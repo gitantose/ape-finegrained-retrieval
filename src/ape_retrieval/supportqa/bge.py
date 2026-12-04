@@ -5,6 +5,8 @@ from collections import Counter, defaultdict
 import fcntl
 from itertools import chain
 import json
+import subprocess
+import sys
 import math
 from pathlib import Path
 import shutil
@@ -17,6 +19,8 @@ from ape_retrieval.benchmarks.metrics import aggregate_splits
 from ape_retrieval.benchmarks.runtime import run_context
 from ape_retrieval.encode import atomic_json
 from ape_retrieval.propsearch import sha256
+from ape_retrieval.run_layout import receipt_path
+from ape_retrieval.supportqa import annotation_hash_matches, dataset_path
 from ape_retrieval.supportqa.supportqa_annotations import read_decomposition
 from ape_retrieval.supportqa.supportqa_evaluation import (CLASSES, MODELS, encode_support,
                                                           rank_frozen_support, read, support_cases)
@@ -31,7 +35,7 @@ def check_checkpoint(config, output):
     spec = config['baselines'][MODEL]
     reference = read(Path(config['reference']))
     support_config = read(Path(config['supportqa_config']))
-    old_config = read(Path(config['supportqa_run']) / 'configuration.json')
+    old_config = read(receipt_path(Path(config['supportqa_run']) / 'configuration.json'))
     teacher = support_config['teacher']
     model_pin = spec['model_id'], spec['revision']
     if (model_pin != (reference['backbone_id'], reference['backbone_revision'])
@@ -50,7 +54,7 @@ def check_checkpoint(config, output):
 
 
 def prior_results(frozen):
-    suite = Path('runs/benchmark-suite')
+    suite = receipt_path('runs/benchmark-suite')
     paths = [frozen / filename for filename in (
         'results.json', 'report.md', 'verification.json', 'support/metrics.json',
         'annotations.jsonl', 'annotation-summary.json', 'selection.json',
@@ -64,11 +68,11 @@ def prior_results(frozen):
     return {str(path): sha256(path) for path in sorted(set(paths)) if path.is_file()}
 
 
-def preflight(config, output):
+def preflight(config, output, config_path=CONFIG):
     check_checkpoint(config, output)
     paths, sources = source_paths(config)
     positions, ids = benchmark_text_index(paths)
-    frozen = Path(config['supportqa_run'])
+    frozen = receipt_path(config['supportqa_run'])
     documents, queries, _, annotation_hash = support_cases(frozen)
     proposition_texts = set()
     for document in documents.values():
@@ -90,7 +94,7 @@ def preflight(config, output):
                 'annotations_sha256': annotation_hash,
                 'fp32_vector_bytes': vector_bytes, 'max_corpus_tensor_bytes': corpus_bytes,
                 'max_score_batch_bytes': score_batch_bytes,
-                'config_sha256': sha256(CONFIG), 'uv_lock_sha256': sha256(Path('uv.lock')),
+                'config_sha256': sha256(config_path), 'uv_lock_sha256': sha256(Path('uv.lock')),
                 'previous_result_hashes': prior_results(frozen)}
     reserve = config['limits']['minimum_free_disk_bytes']
     if (vector_bytes >= config['limits']['storage_bytes']
@@ -153,19 +157,20 @@ def document_ranks(folder, source, ks):
 
 
 def support_metrics_from_ranks(config, output, ks):
-    frozen = Path(config['supportqa_run'])
+    frozen = receipt_path(config['supportqa_run'])
     documents, _, cases, annotation_hash = support_cases(frozen)
-    saved = read(output / 'support' / 'metrics.json')
+    saved = read(receipt_path(output / 'support' / 'metrics.json'))
     predictions = {}
     for model in (*MODELS, MODEL):
         receipt = saved['predictions'][model]
-        path = Path(receipt['file'])
+        path = receipt_path(receipt['file'])
         rows = list(json_lines(path))
         by_query = {row['query_id']: row for row in rows}
         if sha256(path) != receipt['sha256'] or len(rows) != len(cases) or by_query.keys() != cases.keys():
             raise ValueError(f'Invalid SupportQA prediction receipt for {model}')
         predictions[model] = by_query
-    if annotation_hash != saved['input_annotations_sha256']:
+    if not annotation_hash_matches(
+            dataset_path(frozen) / 'annotations.jsonl', saved['input_annotations_sha256'], annotation_hash):
         raise ValueError('BGE scoring used different SupportQA annotations')
     prior_common = set.intersection(*({qid for qid, row in predictions[model].items()
                                        if row['metrics'] is not None} for model in MODELS))
@@ -233,8 +238,14 @@ def support_metrics_from_ranks(config, output, ks):
 
 
 def verify(config, output, preflight_info):
-    previous = prior_results(Path(config['supportqa_run']))
-    if previous != preflight_info['previous_result_hashes']:
+    frozen = receipt_path(config['supportqa_run'])
+    previous = prior_results(frozen)
+    expected = preflight_info['previous_result_hashes']
+    annotations = frozen / 'annotations.jsonl'
+    if previous.keys() != expected.keys() or any(
+            actual != expected[name] and (
+                Path(name) != annotations or not annotation_hash_matches(annotations, expected[name], actual))
+            for name, actual in previous.items()):
         raise ValueError('Previous result or alignment hashes changed since preflight')
     paths, manifests = source_paths(config)
     if manifests != preflight_info['benchmark_manifests']:
@@ -253,29 +264,50 @@ def verify(config, output, preflight_info):
         document_results[dataset] = metrics
     support = support_metrics_from_ranks(config, output, ks)
     results = {'status': 'VERIFIED', 'document_retrieval': document_results, 'within_context_support': support}
-    atomic_json(output / 'results.json', results)
+    results_path = output / 'results.json'
+    if previous == expected:
+        atomic_json(results_path, results)
+    elif read(results_path) != results:
+        raise ValueError('Recomputed metrics differ from the original result')
     receipt = {'status': 'VERIFIED', 'previous_result_files_unchanged': len(previous),
                'common_eligible_queries': len(support['common_eligible_query_ids']),
-               'results_sha256': sha256(output / 'results.json')}
-    atomic_json(output / 'verification.json', receipt)
+               'results_sha256': sha256(results_path)}
+    verification = output / 'verification.json'
+    if previous == expected:
+        atomic_json(verification, receipt)
+    else:
+        if read(verification) != receipt:
+            raise ValueError('Original BGE verification receipt differs')
+        receipt['previous_result_files_unchanged'] -= 1
+        receipt['equivalent_annotation_snapshot'] = str(annotations)
     print(json.dumps(receipt), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('phase', choices=('preflight', 'verify', 'all', *PHASES))
+    parser.add_argument('--config', type=Path)
     args = parser.parse_args()
-    config = read(CONFIG)
+    if args.config is None:
+        if args.phase != 'verify':
+            parser.error('Supply a separate replay configuration with --config')
+        subprocess.run([sys.executable, 'scripts/verify_saved_results.py'], check=True)
+        return
+    config = read(args.config)
     output = Path(config['runs_dir'])
+    if not output.resolve().is_relative_to(Path('runs/retrieval-benchmarks/replays').resolve()):
+        parser.error('Use a separate output under runs/retrieval-benchmarks/replays/')
     output.mkdir(parents=True, exist_ok=True)
-    with Path('runs/benchmark-suite/suite.lock').open('r') as suite_lock:
+    suite_lock_path = receipt_path('runs/benchmark-suite/suite.lock')
+    suite_lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with receipt_path('runs/benchmark-suite/suite.lock').open('a') as suite_lock:
         fcntl.flock(suite_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.phase == 'preflight':
-            preflight(config, output)
+            preflight(config, output, args.config)
             return
         preflight_path = output / 'preflight.json'
         preflight_info = read(preflight_path) if preflight_path.exists() else {}
-        if (preflight_info.get('config_sha256') != sha256(CONFIG)
+        if (preflight_info.get('config_sha256') != sha256(args.config)
                 or preflight_info.get('uv_lock_sha256') != sha256(Path('uv.lock'))):
             raise ValueError('Run the BGE preflight for this configuration first')
         check_checkpoint(config, output)

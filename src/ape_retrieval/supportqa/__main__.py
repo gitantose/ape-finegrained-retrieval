@@ -13,6 +13,7 @@ from ape_retrieval.benchmarks.runtime import run_context
 from ape_retrieval.encode import atomic_json
 from ape_retrieval.supportqa import dataset_path, decompose, reuse_cached_outputs, select
 from ape_retrieval.propsearch import sha256
+from ape_retrieval.run_layout import receipt_path
 
 
 CONFIG = Path('configs/supportqa.json')
@@ -74,7 +75,9 @@ def validate_generation_inputs(config, output):
 
 def run_phase(config, output, phase):
     output.mkdir(parents=True, exist_ok=True)
-    with Path('runs/benchmark-suite/suite.lock').open('r') as suite_lock:
+    suite_lock_path = receipt_path('runs/benchmark-suite/suite.lock')
+    suite_lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with suite_lock_path.open('a') as suite_lock:
         fcntl.flock(suite_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state_path = output / 'status.json'
         state = read(state_path) if state_path.exists() else {'phases': {}}
@@ -199,13 +202,18 @@ def main():
     parser.add_argument('--once', action='store_true', help='Process one semantic review batch')
     parser.add_argument('--batch-size', type=int, default=14, help='Maximum contexts per Codex review batch')
     parser.add_argument('--workers', type=int, choices=(1, 2, 3), default=1, help='Maximum concurrent Codex calls')
+    parser.add_argument('--config', type=Path, default=CONFIG)
     args = parser.parse_args()
-    config = read(CONFIG)
-    output = Path(config['runs_dir'])
+    config = read(args.config)
+    output = receipt_path(config['runs_dir'])
     status = output / 'status.json'
     if status.exists() and read(status)['status'] == 'COMPLETED':
         print((output / 'report.md').read_text(), end='')
         return
+    if args.phase != 'report' and (
+            args.config == CONFIG or Path(config['dataset_dir']).resolve() == Path('data/supportqa').resolve()
+            or not output.resolve().is_relative_to(Path('runs/retrieval-benchmarks/replays').resolve())):
+        parser.error('Supply a separate run configuration and dataset directory for a replay')
     if args.phase == 'annotate':
         if args.batch_size <= 0:
             parser.error('annotation batch size must be positive')

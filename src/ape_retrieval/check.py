@@ -22,10 +22,10 @@ def main():
     parser.add_argument("--config", type=Path, default=Path("configs/reference.json"))
     parser.add_argument("--download", action="store_true", help="Allow pinned artifact acquisition")
     parser.add_argument("--output", type=Path,
-                        help="Report path (default: runs/m1/<device>.json)")
+                        help="Report path (default: runs/retrieval-benchmarks/replays/ape-smoke/<device>.json)")
     args = parser.parse_args()
     if args.output is None:
-        args.output = Path("runs/m1") / f"{args.device}.json"
+        args.output = Path("runs/retrieval-benchmarks/replays/ape-smoke") / f"{args.device}.json"
     config = json.loads(args.config.read_text())
     device = configure_reference(config, args.device)
     started = time.perf_counter()

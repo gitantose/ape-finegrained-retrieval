@@ -3,13 +3,21 @@ set -euo pipefail
 
 cd -- "$(dirname -- "$0")/.."
 export PYTHONDONTWRITEBYTECODE=1
-root=runs/supportqa
+config=${SUPPORTQA_CONFIG:?Supply a separate SupportQA replay configuration via SUPPORTQA_CONFIG}
 batch_size=${1:-14}
 workers=${2:-1}
 [[ "$batch_size" =~ ^[1-9][0-9]*$ ]]
 [[ "$workers" =~ ^[1-3]$ ]]
 python=.venv/bin/python
 module=ape_retrieval.supportqa
+root=$("$python" -c 'import json,sys
+from pathlib import Path
+c=json.load(open(sys.argv[1]))
+if Path(c["dataset_dir"]).resolve() == Path("data/supportqa").resolve() or not Path(c["runs_dir"]).resolve().is_relative_to(Path("runs/retrieval-benchmarks/replays").resolve()):
+    raise SystemExit("Supply distinct run and dataset directories")
+print(c["runs_dir"])' "$config")
+suite_lock=$("$python" -c 'from ape_retrieval.run_layout import receipt_path; print(receipt_path("runs/benchmark-suite/suite.lock"))')
+mkdir -p "$(dirname -- "$suite_lock")"
 
 phase_completed() {
     "$python" -c 'import json, pathlib, sys
@@ -53,7 +61,7 @@ cleanup() {
     fi
     rm -f -- "$root/controller.pid"
     if [ "$result" -ne 0 ] && [ -s "$root/selection.json" ]; then
-        "$python" -u -m "$module" report 9>&- || true
+        "$python" -u -m "$module" report --config "$config" 9>&- || true
         "$python" -c 'import json,sys
 s=json.load(open(sys.argv[1])); status=s["status"]
 print(f"FINAL STATUS {status}" if status != "RUNNING" else "CONTROLLER STOPPED. An independent phase is still active.")' "$root/status.json"
@@ -64,15 +72,15 @@ trap 'exit 130' INT TERM
 
 run_phase() {
     if ! phase_completed "$1"; then
-        "$python" -u -m "$module" "$1" 9>&-
+        "$python" -u -m "$module" "$1" --config "$config" 9>&-
     fi
 }
 
 run_phase prepare
-env -u OPENAI_API_KEY -u CODEX_API_KEY "$python" -u -m "$module" annotate --batch-size "$batch_size" --workers "$workers" 9>&- &
+env -u OPENAI_API_KEY -u CODEX_API_KEY "$python" -u -m "$module" annotate --config "$config" --batch-size "$batch_size" --workers "$workers" 9>&- &
 annotator=$!
 # A previously detached CPU phase retains the common suite lock until it exits.
-flock -x runs/benchmark-suite/suite.lock true 9>&- &
+flock -x "$suite_lock" true 9>&- &
 wait "$!"
 run_phase decompose
 for phase in acquire encode-simcse rank-simcse encode-contriever rank-contriever align support-simcse support-contriever; do

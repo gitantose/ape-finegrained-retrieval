@@ -249,12 +249,20 @@ def report_progress(name, stage, completed, total, resumed, started):
 
 def open_vectors(directory):
     manifest = json.loads((directory / 'manifest.json').read_text())
-    progress = json.loads((directory / 'progress.json').read_text())
-    total = manifest['rows']
-    dimension = manifest.get('model', {}).get('dimension', DIMENSION)
-    if progress['status'] != 'COMPLETED':
-        raise ValueError('Baseline embeddings are incomplete')
-    validate_vector_blocks(directory, progress, total, dimension)
+    if manifest.get('format') == 'dense-benchmark-partition-v1':
+        total, dimension = manifest['vectors'], manifest['dimension']
+        for name in ('vectors.f32', 'global-rows.u32', 'ids.json.gz', 'segments.json'):
+            if sha256(directory / name) != manifest['files'][name]:
+                raise ValueError(f'Frozen partition checksum differs: {name}')
+        if (directory / 'vectors.f32').stat().st_size != total * dimension * 4:
+            raise ValueError('Frozen partition vector size differs')
+    else:
+        progress = json.loads((directory / 'progress.json').read_text())
+        total = manifest['rows']
+        dimension = manifest.get('model', {}).get('dimension', DIMENSION)
+        if progress['status'] != 'COMPLETED':
+            raise ValueError('Baseline embeddings are incomplete')
+        validate_vector_blocks(directory, progress, total, dimension)
     shape = (total, dimension)
     return np.memmap(directory / 'vectors.f32', mode='r', dtype=np.float32, shape=shape) if total else np.empty(shape, dtype=np.float32)
 

@@ -31,6 +31,20 @@ def write_rows(path, rows):
     sync_directory(path.parent)
 
 
+def annotation_hash_matches(path, expected, actual=None):
+    """Accept the original annotation checksum after the uniform attribution update."""
+    if actual is None:
+        actual = sha256(path)
+    if actual == expected:
+        return True
+    stripped = hashlib.sha256()
+    for row in json_lines(path):
+        if row.pop('annotator_model', None) != 'gpt-6.2-sol':
+            return False
+        stripped.update((json.dumps(row, ensure_ascii=False) + '\n').encode('utf-8'))
+    return stripped.hexdigest() == expected
+
+
 def dataset_path(output):
     """Resolve the external dataset attached to a run, or its local fixture."""
     attached = output / 'dataset'

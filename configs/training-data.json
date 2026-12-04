@@ -1,0 +1,43 @@
+{
+  "benchmark_config": "configs/benchmarks.json",
+  "supportqa_config": "configs/supportqa.json",
+  "supportqa_selection": "runs/retrieval-benchmarks/SupportQA/shared/selection.json",
+  "split_output": "runs/training-data/development-split-v1",
+  "generation_output": "runs/training-data/proposition-generation-v1",
+  "split_policy": "docs/training-split-v1.md",
+  "split_policy_sha256": "6f91d92cc7f0b7b1100b4a522fc7628baaa6513832d45ccdcc87bd5c829809bd",
+  "sources": [
+    "nq",
+    "squad"
+  ],
+  "seed": 42,
+  "validation_percent": 10,
+  "questions_per_context": 2,
+  "jaccard_percent": 80,
+  "containment_percent": 85,
+  "minimum_shared_trigrams": 10,
+  "native_sha256": {
+    "data/benchmarks/raw/nq/test.json": "0f180c641c5554d5ff4d5605181165837535bceefbbf35993fa44dc09f95bdb0",
+    "data/benchmarks/raw/nq/train.json": "5bb6bd70c84a8685fa5794f8bec696afb843b61ccbd6a1d95085bdc74b31eeba",
+    "data/benchmarks/raw/squad/plain_text/train-00000-of-00001.parquet": "ea7f52bac024f6b1bdc7aaa2a4ee302cba8c2fdc8d4a235cf18a9a5196b6175b",
+    "data/benchmarks/raw/squad/plain_text/validation-00000-of-00001.parquet": "8c6646d36bd5a95061e076788cf3161d11f6f3e7d625dac7a83bbed0a49f69f7"
+  },
+  "propositionizer_sha256": {
+    "spiece.model": "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86",
+    "model.safetensors": "d8d4d9be60d0150243c38d3d632432df197a7dac1cbb9229bd2c1bca033866e3",
+    "README.md": "36e2f4699bf58da0af0066f36e09f26da4a1999453a40601cd630a636a66250a",
+    "generation_config.json": "bffbc218fd150d938535991586f61ed1568d371e4a235e94a4f52ca75e54f9ff",
+    "tokenizer_config.json": "07dc96640e7771f2905cfd3dda64258cd03e9cde0f5d02d9e65e7fecb4e791b0",
+    "config.json": "c8146134302792b52fff49fd3dd4776ae8e835f9536c262de738942d6959f519",
+    "special_tokens_map.json": "7a1985a994c41886db38c719d2a3d2f40606663cc19d7c5d6a85d349320e06d2",
+    "added_tokens.json": "ea5a91a3234f66ea642c8e672d67f0f493759a9bee6910ae304ea9b9492118b5"
+  },
+  "cuda_policy": "configs/training-generation-cuda.json",
+  "frozen_sha256": {
+    "runs/training-data/development-split-v1/manifest.json": "18e57ddfd12b5d5a4edfb286bc4768cb509a27bda0958bbe6289e84f63aa81c1",
+    "runs/training-data/development-split-v1/verification.json": "bef1084642282749cbf31d39d675e77e390aea7805794a4a9c262432a200c6a4",
+    "runs/training-data/proposition-generation-v1/verification.json": "9c07a32cd6ffb67303d761a7fd1139da6051cdb712dd179056ae71135aec3073",
+    "runs/retrieval-benchmarks/SupportQA/shared/selection.json": "84628ba18a1423a3b1596cdb8c274974193996c99f8a23dcbf3f2353b5396917"
+  },
+  "archived_propositionizer_tokenizer": "models/propositionizer-tokenizer"
+}

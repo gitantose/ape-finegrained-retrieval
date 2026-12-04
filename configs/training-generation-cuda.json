@@ -1,0 +1,10 @@
+{
+  "device": "cuda:0",
+  "dtype": "float32",
+  "tf32": false,
+  "batch_size": 1,
+  "cuda_allocation_limit_bytes": null,
+  "host_memory_bytes": 6442450944,
+  "storage_bytes": 6442450944,
+  "minimum_free_disk_bytes": 2147483648
+}

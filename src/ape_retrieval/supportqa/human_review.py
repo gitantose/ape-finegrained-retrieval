@@ -11,6 +11,8 @@ import re
 from ape_retrieval.benchmarks.data import json_lines
 from ape_retrieval.encode import atomic_json
 from ape_retrieval.propsearch import sha256
+from ape_retrieval.run_layout import receipt_path
+from ape_retrieval.supportqa import annotation_hash_matches
 from ape_retrieval.supportqa.diagnostics import support_metrics
 from ape_retrieval.supportqa.supportqa_annotations import read_decomposition
 
@@ -18,9 +20,9 @@ from ape_retrieval.supportqa.supportqa_annotations import read_decomposition
 DATA = Path('data/supportqa')
 RUN = Path('runs/supportqa')
 BGE = Path('runs/bge-small')
-ROOT = Path('runs/supportqa-human-v1')
+ROOT = receipt_path('runs/supportqa-human-v1')
 MODELS = ('ape', 'bge', 'simcse', 'contriever')
-RANK_FILES = {model: (BGE if model == 'bge' else RUN) / 'support' / f'{model}-predictions.jsonl.gz'
+RANK_FILES = {model: receipt_path((BGE if model == 'bge' else RUN) / 'support' / f'{model}-predictions.jsonl.gz')
               for model in MODELS}
 KS = (1, 5, 10, 20)
 SEEDS = {'evaluation': 20261120, 'diagnostic': 20261121, 'second': 20261122}
@@ -52,7 +54,10 @@ def index(path, key='query_id'):
 
 def verify_hashes(files):
     for name, expected in files.items():
-        if sha256(Path(name)) != expected:
+        path = receipt_path(name)
+        actual = sha256(path)
+        if actual != expected and not (
+                path == DATA / 'annotations.jsonl' and annotation_hash_matches(path, expected, actual)):
             raise ValueError(f'Frozen review artifact changed: {name}')
 
 
@@ -82,12 +87,12 @@ class Study:
     def paths(self, qid):
         doc = self.docs[self.queries[qid]['document_id']]
         digest = doc['context_sha256']
-        return DATA / 'decompositions' / f'{digest}.json', RUN / 'diagnostics' / f'{digest}.json'
+        return DATA / 'decompositions' / f'{digest}.json', receipt_path(RUN / 'diagnostics') / f'{digest}.json'
 
     def evidence(self, qid):
         query = self.queries[qid]
         doc = self.docs[query['document_id']]
-        generated = read_decomposition(RUN, doc)
+        generated = read_decomposition(receipt_path(RUN), doc)
         if generated is None or generated['output_sha256'] != self.silver[qid]['decomposition_version']:
             raise ValueError(f'Frozen proposition join failed for {qid}')
         # Whitelist the fields that the blinded screens are allowed to receive.
@@ -109,11 +114,11 @@ class Study:
     def load_rankings(self):
         if self.ranks:
             return
-        old = read(RUN / 'support/metrics.json')['predictions']
-        bge = read(BGE / 'support/metrics.json')['predictions']['bge']
+        old = read(receipt_path(RUN / 'support/metrics.json'))['predictions']
+        bge = read(receipt_path(BGE / 'support/metrics.json'))['predictions']['bge']
         for model, path in RANK_FILES.items():
             receipt = bge if model == 'bge' else old[model]
-            if Path(receipt['file']) != path or sha256(path) != receipt['sha256']:
+            if receipt_path(receipt['file']) != path or sha256(path) != receipt['sha256']:
                 raise ValueError(f'Frozen {model} prediction hash or path differs')
             self.ranks[model] = index(path)
             if self.ranks[model].keys() != self.queries.keys():
@@ -166,7 +171,7 @@ def evaluation_sample(study):
                     'probability': seats[s, o] / len(strata[s, o]), 'weight': len(strata[s, o]) / seats[s, o]}
                    for s, o in sorted(strata)],
         'cases': provenance(study, selected),
-        'files': {str(path): sha256(path) for path in (DATA / 'documents.jsonl', DATA / 'queries.jsonl',
+        'files': {str(path): sha256(receipt_path(path)) for path in (DATA / 'documents.jsonl', DATA / 'queries.jsonl',
                   DATA / 'annotations.jsonl', RUN / 'selection.json',
                   *{study.paths(qid)[0] for qid in selected})},
     }
@@ -224,7 +229,13 @@ def diagnostic_sample(study, evaluation):
 def prepare(study, root=ROOT):
     root.mkdir(parents=True, exist_ok=True)
     evaluation = evaluation_sample(study)
-    freeze(root / 'evaluation.json', evaluation)
+    evaluation_path = root / 'evaluation.json'
+    if evaluation_path.exists():
+        saved_files = read(evaluation_path)['files']
+        verify_hashes(saved_files)
+        if saved_files.keys() == evaluation['files'].keys():
+            evaluation['files'] = saved_files
+    freeze(evaluation_path, evaluation)
     second = sorted(random.Random(SEEDS['second']).sample(evaluation['query_ids'], 40))
     random.Random(SEEDS['second']).shuffle(second)
     freeze(root / 'second.json', {'schema': 1, 'queue': 'second', 'seed': SEEDS['second'],
@@ -239,7 +250,7 @@ def prepare(study, root=ROOT):
         study.matching(qid)
         artifacts.update(p for p in study.paths(qid) if p.exists())
     diagnostic.update(evaluation_sha256=sha256(root / 'evaluation.json'),
-                      files={str(path): sha256(path) for path in artifacts})
+                      files={str(path): sha256(receipt_path(path)) for path in artifacts})
     freeze(root / 'diagnostic.json', diagnostic)
     print(f'Frozen queues in {root}. Evaluation 200, diagnostic 40, independent second 40.')
 

@@ -11,7 +11,7 @@ from ape_retrieval.benchmarks.data import json_lines
 from ape_retrieval.benchmarks.dense import (benchmark_text_index, checkpoint, encode_index,
     open_vectors, source_paths, text_index_hash, write_rank_block)
 from ape_retrieval.encode import atomic_json
-from ape_retrieval.supportqa import dataset_path, text_hash
+from ape_retrieval.supportqa import annotation_hash_matches, dataset_path, text_hash
 from ape_retrieval.supportqa.diagnostics import support_metrics
 from ape_retrieval.supportqa.supportqa_annotations import read_decomposition, selected_rows
 from ape_retrieval.propsearch import sha256
@@ -162,7 +162,8 @@ def support_cases(output):
     if annotation['status'] != 'COMPLETE':
         raise InterruptedError('Waiting for complete Codex semantic annotation')
     rows_path = dataset_path(output) / 'annotations.jsonl'
-    if sha256(rows_path) != annotation['queries_sha256']:
+    annotation_hash = sha256(rows_path)
+    if not annotation_hash_matches(rows_path, annotation['queries_sha256'], annotation_hash):
         raise ValueError('Support annotation query hash changed')
     documents, by_doc = selected_rows(output)
     queries = {q['query_id']: q for rows in by_doc.values() for q in rows}
@@ -173,7 +174,7 @@ def support_cases(output):
         raise ValueError('Support annotation coverage differs from the frozen query population')
     if any(case['document_id'] != queries[qid]['document_id'] for qid, case in cases.items()):
         raise ValueError('Annotation context does not match original query')
-    return documents, queries, cases, annotation['queries_sha256']
+    return documents, queries, cases, annotation_hash
 
 
 def support_predictions(predict, queries, cases, ks, should_stop):
@@ -197,7 +198,8 @@ def rank_frozen_support(config, output, name, should_stop):
     write_rank_block(rank_path, support_predictions(predict, queries, cases, ks, should_stop))
     del predict
     previous = read(frozen / 'support' / 'metrics.json')
-    if previous['input_annotations_sha256'] != annotation_hash:
+    if not annotation_hash_matches(
+            dataset_path(frozen) / 'annotations.jsonl', previous['input_annotations_sha256'], annotation_hash):
         raise ValueError('Previous predictions used different SupportQA annotations')
     receipts = {**previous['predictions'], name: {'file': str(rank_path), 'sha256': sha256(rank_path)}}
     predictions = {}

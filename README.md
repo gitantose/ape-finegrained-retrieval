@@ -200,6 +200,16 @@ available on Hugging Face. The
 [evaluation report](https://huggingface.co/datasets/antoserra/supportqa-v1/blob/main/evaluation-report.md)
 is hosted with the dataset.
 
+## Reproducibility
+
+Install the pinned Python environment with `uv sync --locked`. The
+[reproduction guide](docs/reproduction.md) explains how to obtain the pinned
+datasets and checkpoints, build the development split, run generation, and
+verify the completed split, generations and saved metrics. The
+[split policy](docs/training-split-v1.md) records the frozen selection and
+leakage rules. Local datasets, checkpoints and run artifacts are excluded
+from Git.
+
 ## Limitations and next steps
 
 Document relevance labels can miss other valid candidates. SupportQA covers
