@@ -47,7 +47,7 @@ def join_inputs(sources: list, distractors: list, queries: list) -> dict:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("configs/propsearch.json"))
-    parser.add_argument("--data-dir", type=Path, default=Path("data/propsearch"))
+    parser.add_argument("--data-dir", type=Path, default=Path("data/benchmarks/propsearch/raw"))
     parser.add_argument("--download", action="store_true")
     args = parser.parse_args()
     config = json.loads(args.config.read_text())

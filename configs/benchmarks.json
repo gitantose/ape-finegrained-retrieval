@@ -8,14 +8,14 @@
     10,
     20
   ],
-  "processed_dir": "data/benchmarks/processed",
-  "runs_dir": "runs/benchmark-suite",
+  "processed_dir": "data/benchmarks",
+  "runs_dir": "runs/benchmark-scratch",
   "encoding_shard_documents": 64,
   "scoring_block_slots": 16384,
   "ranking_checkpoint_queries": 128,
   "storage_roots": [
     "data/benchmarks",
-    "runs/benchmark-suite"
+    "runs/benchmark-scratch"
   ],
   "limits": {
     "host_memory_bytes": 6442450944,
@@ -28,7 +28,7 @@
       "dataset_id": "LLukas22/nq-simplified",
       "revision": "d0b4aa2c6b142fda852d4f4f371c1134560b69fa",
       "configuration": null,
-      "raw_dir": "data/benchmarks/raw/nq",
+      "raw_dir": "data/benchmarks/nq/raw",
       "splits": {
         "test": [
           "test.json"
@@ -43,7 +43,7 @@
       "dataset_id": "rajpurkar/squad",
       "revision": "7b6d24c440a36b6815f21b70d25016731768db1f",
       "configuration": "plain_text",
-      "raw_dir": "data/benchmarks/raw/squad",
+      "raw_dir": "data/benchmarks/squad/raw",
       "splits": {
         "train": [
           "plain_text/train-00000-of-00001.parquet"
@@ -58,7 +58,7 @@
       "dataset_id": "sapienzanlp/propsearch",
       "revision": "37802225e3c9795200f3695404e00a22acdb4a31",
       "config": "configs/propsearch.json",
-      "raw_dir": "data/propsearch",
+      "raw_dir": "data/benchmarks/propsearch/raw",
       "main_split": "train"
     }
   },

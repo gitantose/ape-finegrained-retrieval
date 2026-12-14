@@ -1,0 +1,25 @@
+{
+  "benchmarks": "configs/benchmarks.json",
+  "development_split": "configs/training-data.json",
+  "training": "configs/ape-finetuning.json",
+  "supportqa": {
+    "hub_id": "antoserra/supportqa-v1",
+    "revision": null,
+    "files": {
+      "exclusions-nq-simplified.parquet": "f57f03ffbfe940f917986b5d8dcdaee687eb558d00ed1bcc224b5529607a6e24",
+      "exclusions-squad.parquet": "b9e76dd1029554cdf3601287ea8f3b409593d759a7ef404e92676eb8352298d2",
+      "nq-simplified.parquet": "a36c429790afa40c018c510bdcc82d9f2980152a455f102b3c6d53b8eae7f611",
+      "squad.parquet": "000e4865508502f6e265786069af41e7aff280ce5d584a0a5c1902d5aa6ec5d4"
+    },
+    "prepared_files": {
+      "selection.json": "84628ba18a1423a3b1596cdb8c274974193996c99f8a23dcbf3f2353b5396917",
+      "annotations.jsonl": "089e0916fc982871dba29bdaa46fa117a621ce3f03a0d3d9cf2f251e5a74d076"
+    },
+    "decomposition_inventory_sha256": "afad6fbe706fb1ac8f4b0d79b62606200e1243b8dcf89cf4172dbb924ac7b639"
+  },
+  "training_release": {
+    "local_name": "supportqa-training-v1",
+    "hub_id": null,
+    "revision": null
+  }
+}

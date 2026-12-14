@@ -6,3 +6,32 @@ __pycache__/
 data/
 models/
 runs/
+
+# Local inputs and sensitive workspace materials.
+.env
+.env.*
+*.pem
+*.key
+*.pdf
+AGENTS.md
+.agents/
+.codex/
+private/
+local/
+local-secrets/
+drive-transfer/
+*.safetensors
+*.f32
+*.pt
+*.pth
+*.ckpt
+*.pkl
+*.parquet
+*.jsonl
+*.jsonl.gz
+
+# Local SupportQA review interface and queue instructions.
+/scripts/review_supportqa.py
+/scripts/review_supportqa.html
+/tests/test_supportqa_review_gui.py
+/docs/supportqa-annotation/README.md

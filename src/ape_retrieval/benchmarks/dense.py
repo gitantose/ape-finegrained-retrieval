@@ -14,9 +14,10 @@ import numpy as np
 import torch
 from transformers import AutoTokenizer, BertModel
 
+from ape_retrieval.benchmarks.receipts import historical_metric
 from ape_retrieval.benchmarks.data import json_lines, processed_location, write_line
 from ape_retrieval.benchmarks.encoding import segments
-from ape_retrieval.benchmarks.metrics import aggregate_splits
+from ape_retrieval.benchmarks.metrics import SUCCESS_KS, aggregate_splits
 from ape_retrieval.benchmarks.retrieval import relevant_ranks, top_positions
 from ape_retrieval.encode import atomic_json, sync_directory
 from ape_retrieval.model import configure_reference
@@ -285,6 +286,7 @@ def rank_dataset(config, directory, source, dataset, name, vectors, ids, embeddi
     folder.mkdir(parents=True, exist_ok=True)
     commit_manifest(folder / 'manifest.json', {'encoding': embedding_identity,
         'processed_manifest_sha256': sha256(source / 'manifest.json'), 'rule': rule, 'ks': settings['ks'],
+        'success_ks': list(SUCCESS_KS),
         'query_batch_size': settings['scoring_query_batch_size'],
         'dense_ranking_source_sha256': sha256(Path(__file__)),
         'ranking_source_sha256': sha256(Path(__file__).with_name('retrieval.py')),
@@ -302,7 +304,7 @@ def rank_dataset(config, directory, source, dataset, name, vectors, ids, embeddi
     if state['completed'] != start:
         raise ValueError('Ranking cursor mismatch')
     if state['status'] == 'COMPLETED':
-        if start != len(ids['queries']) or sha256(folder / 'metrics.json') != state['metrics_sha256']:
+        if start != len(ids['queries']) or sha256(historical_metric(folder / 'metrics.json')) != state['metrics_sha256']:
             raise ValueError('Completed ranking no longer matches its receipt')
         return
     doc_ids = list(ids['corpus'])
@@ -345,7 +347,8 @@ def rank_dataset(config, directory, source, dataset, name, vectors, ids, embeddi
         raise ValueError('Ranked coverage differs from the processed query population')
     predictions = (row for block in state['blocks'] for row in json_lines(folder / block['file']))
     metrics_path = folder / 'metrics.json'
-    atomic_json(metrics_path, {'by_split': aggregate_splits(predictions, (rule,), settings['ks'])})
+    atomic_json(metrics_path, {'recall_ks': SUCCESS_KS, 'success_ks': SUCCESS_KS,
+        'by_split': aggregate_splits(predictions, (rule,), SUCCESS_KS, success_ks=SUCCESS_KS)})
     state.update(status='COMPLETED', metrics_sha256=sha256(metrics_path))
     atomic_json(state_path, state)
 

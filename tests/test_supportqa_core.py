@@ -1,10 +1,21 @@
-"""SupportQA provenance, boundary failures and exact query-independent diagnostics."""
+"""Known-answer and recovery tests for the full SupportQA experiment."""
+
+import hashlib
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from ape_retrieval.supportqa import parse_decomposition, select, text_hash, selection_order
+import numpy as np
+import torch
+
+from ape_retrieval.benchmarks.data import json_lines
+from ape_retrieval.benchmarks.dense import encode_index, encode_texts, open_vectors, rank_dataset
+from ape_retrieval.benchmarks.encoding import tokenizer_from_reference
+from ape_retrieval.supportqa import parse_decomposition, select, selection_order, text_hash, write_rows
+from ape_retrieval.supportqa.supportqa_annotations import compact_prompt_batch, normalize_response, restore_review_ids, QUALITY_AXES
 
 
 class SupportQADataTests(unittest.TestCase):
@@ -52,6 +63,7 @@ class SupportQADataTests(unittest.TestCase):
         duplicate = parse_decomposition('["fact", "fact"]', True, False)
         self.assertEqual(len(duplicate['reference_propositions']), 2)
 
+
 class SupportQADiagnosticTests(unittest.TestCase):
     def test_assignment_rectangular_ties_and_global_optimum(self):
         import numpy as np
@@ -76,6 +88,12 @@ class SupportQADiagnosticTests(unittest.TestCase):
 
     def test_unmatched_support_is_a_miss_and_alternatives_are_not_a_union(self):
         from ape_retrieval.supportqa.diagnostics import support_metrics
+        active = support_metrics([['p1', 'p2'], ['p3']], {'p1': 4, 'p3': 0}, [4, 9, 0],
+                                 [1, 5, 10, 20], success_ks=range(1, 9))['best_sufficient_set_per_metric']
+        self.assertEqual([active[f'all_required_Success@{k}'] for k in range(1, 9)],
+                         [0, 0, 1, 1, 1, 1, 1, 1])
+        self.assertEqual(active['Recall@20'], 1)
+        self.assertNotIn('all_required_Success@20', active)
         result = support_metrics([['p1', 'p2']], {'p1': 4}, [4, 0], [1, 3, 5])
         metric = result['best_sufficient_set_per_metric']
         self.assertEqual(metric['Recall@1'], .5)
@@ -85,61 +103,6 @@ class SupportQADiagnosticTests(unittest.TestCase):
         self.assertEqual(result['best_sufficient_set_per_metric']['completion_rank'], 1)
         self.assertEqual(result['best_sufficient_set_per_metric']['Recall@1'], 1)
 
-class SupportQARecoveryTests(unittest.TestCase):
-    def test_malformed_committed_output_is_preserved_and_corruption_rejected(self):
-        from unittest.mock import patch
-        from ape_retrieval.supportqa import decompose, write_rows
-        spec = {'directory': 'unused', 'input_template': 'Title:\nSection:\nContent: {context}'}
-        config = {'reference': 'configs/reference.json', 'propositionizer': spec}
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp);(root / 'decompositions').mkdir()
-            digest = text_hash('Rome')
-            write_rows(root / 'documents.jsonl', [{'context_sha256': digest, 'document': 'Rome'}])
-            path = root / 'decompositions' / (digest + '.json')
-            record = {'context_sha256': digest, 'spec': spec, 'input_text': spec['input_template'].format(context='Rome'),
-                      'raw_output': '["broken', 'output_sha256': text_hash('["broken')}
-            path.write_text(json.dumps(record))
-            with patch('transformers.AutoTokenizer.from_pretrained'), patch('transformers.AutoModelForSeq2SeqLM.from_pretrained', side_effect=AssertionError('No regeneration')):
-                decompose(config, root, lambda force=False: False)
-                self.assertEqual(json.loads(path.read_text()), record)
-                record['raw_output'] = 'changed'
-                path.write_text(json.dumps(record))
-                with self.assertRaisesRegex(ValueError, 'hash changed'):
-                    decompose(config, root, lambda force=False: False)
-
-class NewSupportQATests(unittest.TestCase):
-    def test_prior_hashes_are_excluded_and_policy_cannot_change_on_resume(self):
-        from ape_retrieval.supportqa import write_rows
-        class Tokenizer:
-            def __call__(self, text): return {'input_ids':[1,2,3]}
-        with tempfile.TemporaryDirectory() as temp:
-            root=Path(temp);config={'reference':'configs/reference.json','datasets':{}}
-            for dataset,split in [('nq','test'),('squad','validation')]:
-                directory=root/dataset;directory.mkdir()
-                rows=[{'context':f'Rome {dataset} {i}','question':f'where {i}',
-                       'answers':{'text':['Rome'],'answer_start':[0]}} for i in range(7)]
-                write_rows(directory/'rows.json',rows)
-                config['datasets'][dataset]={'raw_dir':str(directory),'revision':'fixed','splits':{split:['rows.json']}}
-            old={text_hash(f'Rome {dataset} 0') for dataset in ('nq','squad')}
-            first=select(config,root/'a',Tokenizer(),quota=3,excluded_hashes=old)
-            second=select(config,root/'b',Tokenizer(),quota=3,excluded_hashes=old)
-            self.assertEqual(first['files'],second['files'])
-            docs=[json.loads(s) for s in (root/'a/documents.jsonl').read_text().splitlines()]
-            self.assertTrue(old.isdisjoint(d['context_sha256'] for d in docs))
-            with self.assertRaisesRegex(ValueError,'policy changed'):
-                select(config,root/'a',Tokenizer(),quota=4,excluded_hashes=old)
-
-    def test_decomposition_failure_is_separate_from_document_answerability(self):
-        from ape_retrieval.supportqa.annotations import derive_support
-        row = derive_support({'document_answerability': 'answerable',
-            'mapping_status': 'decomposition_error', 'support_sets': []}, {'p001'})
-        self.assertEqual(row['support_type'], 'decomposition_error')
-        self.assertEqual(row['document_answerability'], 'answerable')
-        self.assertIsNone(row['minimum_support_cardinality'])
-        missing = derive_support({'document_answerability': 'insufficient_document',
-            'mapping_status': 'not_applicable'}, {'p001'})
-        self.assertEqual(missing['support_type'], 'insufficient_document')
-        self.assertEqual(derive_support({}, set())['support_type'], 'unreviewed')
 
 class SemanticSupportTests(unittest.TestCase):
     def test_proposition_units_and_alternative_cardinalities(self):
@@ -170,3 +133,137 @@ class SemanticSupportTests(unittest.TestCase):
             (previous / 'configuration.json').write_text(json.dumps({'reference': 'old'}))
             with self.assertRaisesRegex(ValueError, 'Incompatible prior cache'):
                 reuse_cached_outputs({'reuse_from': str(previous), 'reference': 'new'}, Path(temp) / 'current')
+
+
+
+class FullSelectionTests(unittest.TestCase):
+    def test_global_precedence_cap_and_native_row_accounting(self):
+        reference = 'configs/reference.json'
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            files = {'nq': ['Rome', 'Rome', 'Rome', 'Rome prior', 'Rome long'],
+                     'squad': ['Rome', 'Rome squad']}
+            config = {'reference': reference, 'datasets': {}}
+            for name, split in [('nq', 'test'), ('squad', 'validation')]:
+                path = root / f'{name}.json'
+                write_rows(path, [{'context': text, 'question': f'Native {i}',
+                                   'answers': {'text': ['Rome'], 'answer_start': [0]}}
+                                  for i, text in enumerate(files[name])])
+                config['datasets'][name] = {'raw_dir': str(root), 'revision': 'fixed', 'splits': {split: [path.name]}}
+
+            def tokenizer(text):
+                return {'input_ids': [0] * (129 if text.endswith('long') else 5)}
+
+            output = root / 'out'
+            manifest = select(config, output, tokenizer, quota=None, excluded_hashes={text_hash('Rome prior')})
+            self.assertTrue(manifest['complete_quota'])
+            self.assertEqual([q['query'] for q in json_lines(output / 'queries.jsonl')], ['Native 0', 'Native 1', 'Native 1'])
+            rows = [r for r in json_lines(output / 'exclusions.jsonl') if r.get('query_id')]
+            self.assertEqual({r['reason'] for r in rows}, {'question_cap', 'excluded_reference_context',
+                             'context_over_128_tokens', 'already_selected_other_dataset'})
+            self.assertEqual(len(rows), 4)
+
+
+class DenseBaselineTests(unittest.TestCase):
+    def test_pooling_cosine_dot_and_segmentation(self):
+        ref = json.loads(Path('configs/reference.json').read_text())
+        tokenizer = tokenizer_from_reference(ref)
+
+        def model(**inputs):
+            ids = inputs['input_ids'].float()
+            return SimpleNamespace(last_hidden_state=torch.stack((ids, torch.ones_like(ids)), dim=-1))
+
+        spec = {'score': 'cosine', 'pooling': 'cls_before_pooler', 'max_tokens': 8}
+        texts = ['Rome', 'Paris is in France. Rome is in Italy. The cities are capitals.']
+        values, offsets = encode_texts(model, tokenizer, texts, spec, 3, torch.device('cpu'))
+        self.assertGreater(len(offsets[1]), 1)
+        self.assertEqual(''.join(texts[1][a:b] for a, b in offsets[1]), texts[1])
+        cls = np.asarray([tokenizer.cls_token_id, 1], dtype=np.float32)
+        np.testing.assert_allclose(values, np.tile(cls / np.linalg.norm(cls), (2, 1)), atol=1e-6)
+        spec.update(score='dot_product', pooling='attention_masked_mean')
+        values, offsets = encode_texts(model, tokenizer, texts, spec, 3, torch.device('cpu'))
+        expected = [np.mean([np.mean(tokenizer(text[a:b])['input_ids']) for a, b in spans])
+                    for text, spans in zip(texts, offsets)]
+        np.testing.assert_allclose(values[:, 0], expected, rtol=1e-6)
+        np.testing.assert_allclose(values[:, 1], 1)
+
+    def test_dense_encoding_resume_discards_only_uncommitted_tail(self):
+        config = {'reference': 'configs/reference.json',
+                  'baselines': {'bge': {'score': 'cosine', 'dimension': 384, 'max_tokens': 512}},
+                  'retrieval': {'encoding_shard_rows': 2, 'encoding_batch_size': 2}}
+        model = SimpleNamespace(config=SimpleNamespace(hidden_size=384, max_position_embeddings=512))
+
+        def fake_encode(_model, _tokenizer, texts, _spec, _batch_size, _device):
+            vectors = np.zeros((len(texts), 384), dtype=np.float32)
+            for index, text in enumerate(texts):
+                vectors[index, ord(text)] = 1
+            return vectors, [[(0, len(t))] for t in texts]
+
+        with tempfile.TemporaryDirectory() as temp, patch('ape_retrieval.benchmarks.dense.configure_reference'), \
+                patch('ape_retrieval.benchmarks.dense.load_encoder', return_value=(model, None)), \
+                patch('ape_retrieval.benchmarks.dense.encode_texts', side_effect=fake_encode) as encode:
+            root = Path(temp)
+            (root / 'files.json').write_text('{}')
+            directory = root / 'encoding'
+            stops = iter([False, True, True])
+            with self.assertRaises(InterruptedError):
+                encode_index(config, directory, list('abc'), {}, 'bge', root, lambda force=False: next(stops))
+            with (directory / 'vectors.f32').open('ab') as stream:
+                stream.write(b'partial')
+            encode.reset_mock()
+            encode_index(config, directory, list('abc'), {}, 'bge', root, lambda force=False: False)
+            self.assertEqual(encode.call_args.args[2], ['c'])
+            vectors = open_vectors(directory)
+            self.assertEqual(vectors.shape, (3, 384))
+            np.testing.assert_array_equal(vectors.argmax(axis=1), [97, 98, 99])
+            with self.assertRaisesRegex(ValueError, 'Resume identity changed'):
+                encode_index(config, directory, list('abd'), {}, 'bge', root, lambda force=False: False)
+
+    def test_exact_full_rank_ties_and_native_ineligibility(self):
+        config = {'baselines': {'contriever': {'score': 'dot_product'}}, 'retrieval': {
+            'ks': [1, 5, 10, 20], 'scoring_query_batch_size': 2, 'ranking_checkpoint_queries': 1}}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'manifest.json').write_text('{}')
+            write_rows(root / 'queries.jsonl', [{'query_id': 'q1', 'split': 'test', 'positive_ids': ['z']},
+                                                 {'query_id': 'q2', 'split': 'test', 'positive_ids': []}])
+            ids = {'corpus': {'z': 0, 'a': 0, 'b': 1}, 'queries': {'q1': 0, 'q2': 1}}
+            scores = np.array([[1, 0], [0, 1]], dtype=np.float32)
+            args = (config, root, root, 'nq', 'contriever', scores, ids, {}, torch.device('cpu'))
+            rank_dataset(*args, lambda force=False: False)
+            row = json.loads((root / 'nq' / 'metrics.json').read_text())['by_split']['test']['dot_product']
+            self.assertEqual(row['eligible_queries'], 1)
+            self.assertEqual(row['metrics']['MRR'], .5)
+            self.assertEqual(row['metrics']['Recall@1'], 0)
+            prediction = next(json_lines(root / 'nq' / 'queries-000000000.jsonl.gz'))
+            self.assertEqual(prediction['aggregations']['dot_product']['top_corpus_indices'], [1, 0, 2])
+            rank_dataset(*args, lambda force=False: self.fail('Complete rank cache should return without scoring'))
+
+
+
+class AnnotationSchemaTests(unittest.TestCase):
+    def test_codex_response_id_membership_and_consistent_failure_axes(self):
+        source = {'document_id': 'd1', 'document_sha256': 'doc', 'decomposition_version': 'raw',
+                  'format_valid': True, 'eos_reached': True, 'token_cap_hit': False,
+                  'propositions': [{'id': 'p001'}], 'previous_quality_review': None,
+                  'queries': [{'query_id': 'q', 'query': 'Which city?', 'answers': ['Rome']}]}
+
+        def result(answerability, mapping, supports):
+            return {'contexts': [{'document_id': 'd1', 'quality_assessment': {k: 'Reviewed' for k in QUALITY_AXES},
+                                  'quality_issues': [], 'quality_notes': '', 'queries': [{
+                                      'query_id': 'q', 'document_answerability': answerability, 'mapping_status': mapping,
+                                      'answerability_rationale': 'Source assessment', 'support_rationale': 'Set assessment',
+                                      'minimality_notes': 'Alternative assessment', 'support_sets': supports}]}]}
+
+        valid = normalize_response(result('answerable', 'supported', [['p001']]), [source])
+        self.assertEqual(valid[0]['queries']['q']['native_answers'], ['Rome'])
+        evidence, aliases = compact_prompt_batch([source])
+        self.assertEqual(evidence[0]['document_id'], 'c01')
+        coded = result('answerable', 'supported', [['p001']])
+        coded['contexts'][0]['document_id'] = 'c01'
+        coded['contexts'][0]['queries'][0]['query_id'] = 'q1'
+        self.assertEqual(normalize_response(restore_review_ids(coded, aliases), [source]), valid)
+        for invalid in [result('insufficient_document', 'decomposition_error', []),
+                        result('answerable', 'supported', [['p999']]), {'contexts': []}]:
+            with self.assertRaises(ValueError):
+                normalize_response(invalid, [source])

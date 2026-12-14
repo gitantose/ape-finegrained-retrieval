@@ -1,0 +1,40 @@
+{
+  "reference": "configs/reference.json",
+  "data_directory": "data/training/supportqa-training-v1/prepared",
+  "data_sha256": {
+    "contexts-train.parquet": "0ecd5633e47fd885bb42dfa29b79fdbcd5b2a640c54f588838070b343f8d5aa6",
+    "contexts-validation.parquet": "259460f314c07ca68b3719025aa2edc29884569134e9028bf70ceb725bde94aa",
+    "queries-train.parquet": "44e94cd7fc02fcfba04bed0b4fb2eb605cee695ec531009ca628a4781e2660d4",
+    "queries-validation.parquet": "692168c99d1204841538442842ac11ccacd2dccdabc1f5069383b4d26bd0b7ee"
+  },
+  "teacher_model_sha256": "3c9f31665447c8911517620762200d2245a2518d6e7208acc78cd9db317e21ad",
+  "query_prefix": "query: ",
+  "query_slot_index": 0,
+  "query_slot_status": "provisional zero-based index with no upstream semantic privilege",
+  "ape_token_limit": 128,
+  "teacher_token_limit": 512,
+  "context_slots": 8,
+  "document_batch_size": 8,
+  "query_batch_size": 8,
+  "teacher_batch_size": 32,
+  "document_internal_weights": [
+    1.0,
+    1.0,
+    0.1
+  ],
+  "repulsion_activity_threshold": 0.5,
+  "document_weight": 1.0,
+  "query_weight": 1.0,
+  "encoder_lr": 5e-06,
+  "decoder_lr": 2e-05,
+  "weight_decay": 0.01,
+  "gradient_clip": 1.0,
+  "warmup_steps": 500,
+  "seed": 42,
+  "epochs": 5,
+  "patience": 2,
+  "host_memory_bytes": 6442450944,
+  "cuda_reserved_bytes": 2147483648,
+  "new_output_bytes": 6442450944,
+  "free_disk_reserve_bytes": 2147483648
+}

@@ -155,7 +155,7 @@ def processed_location(config, name):
     if name == "propsearch":
         identity["release_loader_sha256"] = sha256(Path(__file__).parent.parent / "propsearch.py")
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    output = Path(config["processed_dir"]) / name / key
+    output = Path(config["processed_dir"]) / name / "prepared" / key
     return output, identity
 
 

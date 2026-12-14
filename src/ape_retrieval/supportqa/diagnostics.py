@@ -12,7 +12,7 @@ from ape_retrieval.benchmarks.data import json_lines
 from ape_retrieval.encode import atomic_json
 from ape_retrieval.model import configure_reference, load_model
 from ape_retrieval.propsearch import sha256
-from ape_retrieval.supportqa import dataset_path
+from ape_retrieval.supportqa import dataset_path, writable_decomposition_directory
 
 
 def assignment(similarity):
@@ -60,7 +60,7 @@ def assignment(similarity):
     return fixed
 
 
-def support_metrics(sufficient_sets, mapping, ranked_slots, ks=(1, 3, 5)):
+def support_metrics(sufficient_sets, mapping, ranked_slots, ks=(1, 3, 5), *, success_ks=None):
     positions = {slot: i + 1 for i, slot in enumerate(ranked_slots)}
     alternatives = []
     for support in sufficient_sets:
@@ -73,6 +73,7 @@ def support_metrics(sufficient_sets, mapping, ranked_slots, ks=(1, 3, 5)):
                    'completion_rank': max(present) if len(present) == len(support) else None}
         for k in ks:
             metrics[f'Recall@{k}'] = sum(r is not None and r <= k for r in ranks) / len(support)
+        for k in ks if success_ks is None else success_ks:
             metrics[f'all_required_Success@{k}'] = float(all(r is not None and r <= k for r in ranks))
         alternatives.append({'support_ids': support, 'ranks': ranks, 'metrics': metrics})
     if not alternatives:
@@ -131,6 +132,7 @@ def encode_ape(model, texts, reference, output, should_stop):
 
 
 def diagnose(config, output, should_stop):
+    decomposition_dir = writable_decomposition_directory(output)
     from huggingface_hub import snapshot_download
     from transformers import AutoModel, AutoTokenizer
     from ape.evaluation.encoders import PooledEncoder
@@ -141,13 +143,14 @@ def diagnose(config, output, should_stop):
     destination.mkdir(exist_ok=True)
     documents = list(json_lines(dataset_path(output) / 'documents.jsonl'))
     queries = list(json_lines(dataset_path(output) / 'queries.jsonl'))
+    decompositions = {d['document_id']: json.loads((decomposition_dir / (d['context_sha256'] + '.json')).read_text())
+                      for d in documents}
     texts = list(dict.fromkeys([d['document'] for d in documents] + [q['query'] for q in queries]))
     pending = any(not (output / 'encodings' / (text_hash(t) + '.json')).exists() for t in texts)
     model = load_model(reference, device).requires_grad_(False) if pending else None
     encoded = encode_ape(model, texts, reference, output, should_stop)
     del model
     torch.cuda.empty_cache()
-    decompositions = {d['document_id']: json.loads((output / 'decompositions' / (d['context_sha256'] + '.json')).read_text()) for d in documents}
     contexts = {}
     for doc in documents:
         path = destination / (doc['context_sha256'] + '.json')

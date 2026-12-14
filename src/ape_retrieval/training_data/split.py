@@ -25,8 +25,8 @@ from ape_retrieval.training_data.overlap import (
 CONFIG = Path(SETTINGS['benchmark_config'])
 POLICY = Path(SETTINGS['split_policy'])
 POLICY_SHA256 = SETTINGS['split_policy_sha256']
-SUPPORTQA = Path(json.loads(Path(SETTINGS['supportqa_config']).read_text())['dataset_dir'])
 SELECTION = Path(SETTINGS['supportqa_selection'])
+SUPPORTQA = SELECTION.parent
 SOURCES = tuple(SETTINGS['sources'])
 SEED = SETTINGS['seed']
 
@@ -39,7 +39,7 @@ def resolve_inputs():
     if sha256(POLICY) != POLICY_SHA256:
         raise ValueError('Training split v1 policy checksum changed')
     config = read_json(CONFIG)
-    if sha256(SELECTION) != SETTINGS['frozen_sha256'][str(SELECTION)]:
+    if sha256(SELECTION) != SETTINGS['supportqa_selection_sha256']:
         raise ValueError('Frozen SupportQA selection receipt checksum changed')
     selection = read_json(SELECTION)
     reference_path = Path(config['reference'])
@@ -63,7 +63,7 @@ def resolve_inputs():
             revision, digest, _ = metadata.read_text().splitlines()
             if (revision != spec['revision'] or path.stat().st_size != files[filename]
                     or digest != SETTINGS['native_sha256'][str(path)]
-                    or digest != selection['source_files'][str(path)] or sha256(path) != digest):
+                    or digest != selection['source_files'][f'data/benchmarks/raw/{dataset}/{filename}'] or sha256(path) != digest):
                 raise ValueError(f'Acquisition checksum, revision or size mismatch for {path}')
             paths.extend([path, metadata])
         specs[dataset] = spec

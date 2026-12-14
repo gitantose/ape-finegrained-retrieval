@@ -65,19 +65,6 @@ def identity(config, processed, reference):
              "source_sha256": {name: sha256(Path(__file__) if name == "encoding.py" else Path(__file__).parent.parent / name)
                                for name in ("encoding.py", "model.py", "encode.py")},
              "lock_sha256": sha256(Path("uv.lock"))}
-    compatibility = Path(config["runs_dir"]) / "layout-compatibility.json" if "runs_dir" in config else None
-    if compatibility and compatibility.exists():
-        receipt = json.loads(compatibility.read_text())
-        record = receipt['completed_encodings'].get(processed.parent.name)
-        if record and receipt['configuration'] == config and receipt['current_source_sha256'] == value['source_sha256']:
-            previous = record['identity']
-            if all(previous.get(k) == v for k, v in value.items() if k != 'source_sha256'):
-                key = hashlib.sha256(json.dumps(previous, sort_keys=True).encode()).hexdigest()
-                directory = Path(config['runs_dir']) / processed.parent.name / key / 'encoding'
-                if (sha256(directory / 'manifest.json') != record['manifest_sha256']
-                        or sha256(directory / 'progress.json') != record['progress_sha256']):
-                    raise ValueError('Preserved encoding receipt changed')
-                return previous, key
     key = hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
     return value, key
 

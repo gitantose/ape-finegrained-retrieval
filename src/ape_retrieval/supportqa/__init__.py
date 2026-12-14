@@ -12,6 +12,9 @@ from ape_retrieval.encode import atomic_json, sync_directory
 from ape_retrieval.propsearch import sha256
 
 
+FROZEN_DATASET = Path(__file__).resolve().parents[3] / 'data/benchmarks/supportqa/prepared'
+
+
 def text_hash(text):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
@@ -51,9 +54,40 @@ def dataset_path(output):
     return attached.resolve(strict=True) if attached.is_symlink() else output
 
 
+def decomposition_directory(output):
+    """Use the frozen dataset or the replay's existing decomposition directory."""
+    dataset = dataset_path(output)
+    destination = dataset / 'decompositions'
+    if dataset.resolve() == FROZEN_DATASET.resolve():
+        return destination
+    legacy = output / 'decompositions'
+    if legacy.exists() or legacy.is_symlink():
+        if (destination.exists() or destination.is_symlink()) and destination.resolve() != legacy.resolve():
+            raise ValueError('Replay has two different decomposition directories')
+        return legacy
+    return destination if destination.exists() or destination.is_symlink() else legacy
+
+
+def require_writable_supportqa_path(path):
+    resolved = path.resolve()
+    frozen = FROZEN_DATASET.resolve()
+    if resolved.is_relative_to(frozen) or frozen.is_relative_to(resolved):
+        raise ValueError('Frozen SupportQA dataset is read-only. Use an isolated replay dataset.')
+
+
+def writable_decomposition_directory(output):
+    dataset = dataset_path(output)
+    require_writable_supportqa_path(output)
+    require_writable_supportqa_path(dataset)
+    destination = decomposition_directory(output).resolve()
+    require_writable_supportqa_path(destination)
+    if destination not in {dataset.resolve() / 'decompositions', output.resolve() / 'decompositions'}:
+        raise ValueError('Replay decompositions must stay within its dataset or run directory')
+    return destination
+
+
 def select(config, output, tokenizer, quota=100, excluded_hashes=()):
     """Freeze whole contexts before any generator/APE performance is observed."""
-    output.mkdir(parents=True, exist_ok=True)
     dataset_directory = dataset_path(output)
     if (output / 'selection.json').exists():
         saved = json.loads((output / 'selection.json').read_text())
@@ -63,6 +97,9 @@ def select(config, output, tokenizer, quota=100, excluded_hashes=()):
             if sha256(dataset_directory / name) != digest:
                 raise ValueError('Frozen selection corruption')
         return saved
+    require_writable_supportqa_path(output)
+    require_writable_supportqa_path(dataset_directory)
+    output.mkdir(parents=True, exist_ok=True)
     documents, queries, excluded, summaries = [], [], [], {}
     selected_hashes = set()
     for dataset, split in [('nq', 'test'), ('squad', 'validation')]:
@@ -171,7 +208,10 @@ def select(config, output, tokenizer, quota=100, excluded_hashes=()):
 
 def reuse_cached_outputs(config, output):
     """Link immutable compatible reference outputs."""
+    destination = writable_decomposition_directory(output)
     previous = Path(config['reuse_from'])
+    previous_data = dataset_path(previous)
+    previous_decompositions = decomposition_directory(previous)
     prior = json.loads((previous / 'configuration.json').read_text())
     for key in ('reference', 'teacher', 'diagnostics'):
         if prior[key] != config[key]:
@@ -185,26 +225,27 @@ def reuse_cached_outputs(config, output):
         raise ValueError('Dependency identity changed')
     dataset_directory = dataset_path(output)
     documents = list(json_lines(dataset_directory / 'documents.jsonl'))
-    old = {d['context_sha256']: d for d in json_lines(previous / 'documents.jsonl')}
+    old = {d['context_sha256']: d for d in json_lines(previous_data / 'documents.jsonl')}
     current = {d['context_sha256']: d for d in documents}
     if not old.keys() <= current.keys():
         raise ValueError('Extended selection lost previous contexts')
     prior_selection = json.loads((previous / 'selection.json').read_text())
-    if sha256(previous / 'documents.jsonl') != prior_selection['files']['documents.jsonl']:
+    if sha256(previous_data / 'documents.jsonl') != prior_selection['files']['documents.jsonl']:
         raise ValueError('Prior selection has changed')
     linked = {}
     def link(source, target):
+        require_writable_supportqa_path(target.parent)
         target.parent.mkdir(exist_ok=True)
         if target.exists():
             if sha256(target) != sha256(source):
                 raise ValueError('Conflicting committed cache')
         else:
             target.symlink_to(os.path.relpath(source.resolve(), target.parent.resolve()))
-        linked[str(target.relative_to(output))] = {'source': str(source), 'sha256': sha256(source)}
+        linked[os.path.relpath(target, output)] = {'source': str(source), 'sha256': sha256(source)}
     for digest, doc in old.items():
         if doc['document'] != current[digest]['document']:
             raise ValueError('Context changed')
-        source = previous / 'decompositions' / (digest + '.json')
+        source = previous_decompositions / (digest + '.json')
         dec = json.loads(source.read_text())
         if (generation_spec(dec['spec']) != generation_spec(config['propositionizer']) or dec['context_sha256'] != digest
                 or dec['input_text'] != config['propositionizer']['input_template'].format(context=doc['document'])
@@ -213,7 +254,7 @@ def reuse_cached_outputs(config, output):
         diagnostic = previous / 'diagnostics' / source.name
         if json.loads(diagnostic.read_text())['decomposition_output_sha256'] != dec['output_sha256']:
             raise ValueError('Prior matching decomposition mismatch')
-        link(source, output / 'decompositions' / source.name)
+        link(source, destination / source.name)
         link(diagnostic, output / 'diagnostics' / source.name)
     texts = {d['document'] for d in documents} | {q['query'] for q in json_lines(dataset_directory / 'queries.jsonl')}
     for text in texts:
@@ -227,12 +268,14 @@ def reuse_cached_outputs(config, output):
     for name, digest in model_hashes.items():
         if sha256(Path(config['propositionizer']['directory']) / name) != digest:
             raise ValueError('Reused model hash mismatch')
-    atomic_json(output / 'model-files.json', model_hashes)
     record = {'previous_run': str(previous), 'previous_config_sha256': sha256(previous / 'configuration.json'),
               'previous_budget_sha256': sha256(previous / 'budget.json'),
               'reused_contexts': len(old), 'new_contexts': len(current) - len(old),
               'method': 'relative symbolic links to immutable outputs; no data/model duplication', 'files': linked}
-    atomic_json(output / 'cache-reuse.json', record)
+    for path, contents in ((output / 'model-files.json', model_hashes), (output / 'cache-reuse.json', record)):
+        if path.with_suffix('.json.tmp').is_symlink():
+            raise ValueError(f'Refusing to follow a cache receipt temporary symlink: {path}')
+        atomic_json(path, contents)
     return record
 
 
@@ -255,17 +298,13 @@ def parse_decomposition(raw, eos_reached, cap_hit):
 
 
 def decompose(config, output, should_stop):
-    import torch
-    from transformers import AutoModelForSeq2SeqLM, AutoTokenizer, StoppingCriteria
-    from ape_retrieval.model import configure_reference
+    destination = writable_decomposition_directory(output)
     spec = config['propositionizer']
-    reference = json.loads(Path(config['reference']).read_text())
-    configure_reference(reference, 'cpu')
-    tokenizer = AutoTokenizer.from_pretrained(spec['directory'], local_files_only=True)
     documents = list(json_lines(dataset_path(output) / 'documents.jsonl'))
-    destination = output / 'decompositions'
     destination.mkdir(exist_ok=True)
     for doc in documents:
+        if doc['context_sha256'] != text_hash(doc['document']):
+            raise ValueError('Selected context hash changed')
         path = destination / (doc['context_sha256'] + '.json')
         if path.exists():
             saved = json.loads(path.read_text())
@@ -276,6 +315,12 @@ def decompose(config, output, should_stop):
     pending = [d for d in documents if not (destination / (d['context_sha256'] + '.json')).exists()]
     if not pending:
         return
+    import torch
+    from transformers import AutoModelForSeq2SeqLM, AutoTokenizer, StoppingCriteria
+    from ape_retrieval.model import configure_reference
+    reference = json.loads(Path(config['reference']).read_text())
+    configure_reference(reference, 'cpu')
+    tokenizer = AutoTokenizer.from_pretrained(spec['directory'], local_files_only=True)
     model = AutoModelForSeq2SeqLM.from_pretrained(spec['directory'], local_files_only=True,
                                                  dtype=torch.float32).eval().requires_grad_(False)
     class BudgetStop(StoppingCriteria):
@@ -309,6 +354,8 @@ def decompose(config, output, should_stop):
                   **parse_decomposition(raw, eos, cap)}
         record['reference_n_atoms'] = len(record['reference_propositions'])
         record['output_sha256'] = text_hash(raw)
+        if path.exists() or path.is_symlink() or path.with_suffix('.json.tmp').is_symlink():
+            raise ValueError('Refusing to overwrite an existing decomposition or follow a temporary symlink')
         atomic_json(path, record)
         now = time.monotonic()
         if now - last_log >= 45 or completed == len(pending) or record['potentially_incomplete']:

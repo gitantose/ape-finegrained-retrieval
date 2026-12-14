@@ -1,0 +1,125 @@
+{
+  "type": "object",
+  "properties": {
+    "contexts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "document_id": {
+            "type": "string"
+          },
+          "quality_assessment": {
+            "type": "object",
+            "properties": {
+              "faithfulness": {
+                "type": "string"
+              },
+              "atomicity": {
+                "type": "string"
+              },
+              "completeness": {
+                "type": "string"
+              },
+              "duplicates": {
+                "type": "string"
+              },
+              "qualifiers": {
+                "type": "string"
+              },
+              "references": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "faithfulness",
+              "atomicity",
+              "completeness",
+              "duplicates",
+              "qualifiers",
+              "references"
+            ],
+            "additionalProperties": false
+          },
+          "quality_issues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "quality_notes": {
+            "type": "string"
+          },
+          "queries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "query_id": {
+                  "type": "string"
+                },
+                "document_answerability": {
+                  "type": "string",
+                  "enum": [
+                    "answerable",
+                    "insufficient_document",
+                    "ambiguous"
+                  ]
+                },
+                "mapping_status": {
+                  "type": "string",
+                  "enum": [
+                    "supported",
+                    "decomposition_error",
+                    "ambiguous",
+                    "not_applicable"
+                  ]
+                },
+                "answerability_rationale": {
+                  "type": "string"
+                },
+                "support_rationale": {
+                  "type": "string"
+                },
+                "minimality_notes": {
+                  "type": "string"
+                },
+                "support_sets": {
+                  "type": "array",
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "required": [
+                "query_id",
+                "document_answerability",
+                "mapping_status",
+                "answerability_rationale",
+                "support_rationale",
+                "minimality_notes",
+                "support_sets"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "document_id",
+          "quality_assessment",
+          "quality_issues",
+          "quality_notes",
+          "queries"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "contexts"
+  ],
+  "additionalProperties": false
+}

@@ -7,7 +7,6 @@ from pathlib import Path
 from ape_retrieval.benchmarks.data import answer_audit, json_lines, source_rows
 from ape_retrieval.encode import atomic_json
 from ape_retrieval.propsearch import sha256
-from ape_retrieval.run_layout import receipt_hashes
 from ape_retrieval.supportqa import text_hash
 from ape_retrieval.training_data import SETTINGS, SETTINGS_PATH
 from ape_retrieval.training_data.overlap import context_links, normalize, pair_scope, question_signals
@@ -115,20 +114,10 @@ def verify(output):
     for name, digest in receipt['output_sha256'].items():
         require(sha256(output / name) == digest, f'Output hash mismatch for {name}')
     require(sha256(output / 'policy.md') == POLICY_SHA256, 'Policy copy differs from frozen policy')
-    legacy_policy = '../private/TRAINING_SPLIT_V1.md'
-    legacy = legacy_policy in receipt['input_sha256']
-    if legacy:
-        expected = SETTINGS['frozen_sha256'][SETTINGS['split_output'] + '/manifest.json']
-        require(sha256(output / 'manifest.json') == expected, 'Unknown historical split manifest')
-    else:
-        for name, path in implementation_paths().items():
-            require(sha256(path) == receipt['implementation_sha256'][name], f'Implementation drift for {name}')
+    for name, path in implementation_paths().items():
+        require(sha256(path) == receipt['implementation_sha256'][name], f'Implementation drift for {name}')
     specs, tokenizer, input_receipt = resolve_inputs()
-    observed = input_receipt['input_sha256']
-    if legacy:
-        observed.pop(str(SETTINGS_PATH))
-        observed[legacy_policy] = observed.pop(str(POLICY))
-    require(observed == receipt_hashes(receipt['input_sha256'])
+    require(input_receipt['input_sha256'] == receipt['input_sha256']
             and input_receipt['tokenizer'] == receipt['tokenizer'], 'Input or tokenizer drift')
     documents, queries = frozen_supportqa(specs)
     supportqa_matches = verify_native_supportqa(specs, documents, queries)
@@ -301,13 +290,8 @@ def verify(output):
     verification_path = output / 'verification.json'
     if verification_path.exists():
         previous = read_json(verification_path)
-        if legacy:
-            require(sha256(verification_path) == SETTINGS['frozen_sha256'][
-                SETTINGS['split_output'] + '/verification.json'], 'Historical split verification changed')
-            result['verification_code_sha256'] = previous['verification_code_sha256']
         require(previous == result, 'Rechecked split differs from its saved verification')
     else:
-        require(not legacy, 'Supply the original verification receipt for the historical split')
         atomic_json(verification_path, result)
     print('Verified native joins, grouped assignments and fresh retained-vs-SupportQA overlap audit', flush=True)
     return result

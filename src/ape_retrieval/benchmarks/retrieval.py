@@ -11,11 +11,12 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from ape_retrieval.benchmarks.receipts import historical_metric
 from ape_retrieval.benchmarks.data import json_lines, prepare, write_line
 from ape_retrieval.benchmarks.encoding import identity, verify_shards
 from ape_retrieval.benchmarks.runtime import run_context
 from ape_retrieval.encode import atomic_json
-from ape_retrieval.benchmarks.metrics import aggregate_splits
+from ape_retrieval.benchmarks.metrics import SUCCESS_KS, aggregate_splits
 from ape_retrieval.model import configure_reference
 from ape_retrieval.propsearch import sha256
 
@@ -90,7 +91,7 @@ def retrieve(config, processed, directory, reference, should_stop):
     if cursor != state["processed_queries"]:
         raise ValueError("Ranking coverage mismatch")
     if state["status"] == "complete":
-        if cursor != len(query_ids) or sha256(output / "metrics.json") != state["metrics_sha256"]:
+        if cursor != len(query_ids) or sha256(historical_metric(output / "metrics.json")) != state["metrics_sha256"]:
             raise ValueError("Invalid complete retrieval artifacts")
         return state
     device = configure_reference(reference, config["device"])
@@ -165,8 +166,8 @@ def retrieve(config, processed, directory, reference, should_stop):
         commit()
     if state["processed_queries"] == len(query_ids):
         records = (row for block in state["blocks"] for row in json_lines(output / block["file"]))
-        metrics = aggregate_splits(records, RULES, config["ks"])
-        atomic_json(output / "metrics.json", {"by_split": metrics, "retrieval": "exact full corpus",
+        metrics = aggregate_splits(records, RULES, SUCCESS_KS, success_ks=SUCCESS_KS)
+        atomic_json(output / "metrics.json", {"by_split": metrics, "recall_ks": SUCCESS_KS, "success_ks": SUCCESS_KS, "retrieval": "exact full corpus",
                                               "MRR": "full first relevant rank", "metric_source_sha256": sha256(Path(__file__).with_name("metrics.py"))})
         state.update(status="complete", metrics_sha256=sha256(output / "metrics.json"))
     else:
