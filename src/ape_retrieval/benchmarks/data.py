@@ -1,13 +1,11 @@
 """Pinned source acquisition and deterministic benchmark-specific qrels/corpora."""
 
-import argparse
 from collections import Counter, defaultdict
 import hashlib
 import gzip
 import json
 from pathlib import Path
 
-from huggingface_hub import snapshot_download
 import pyarrow.parquet as pq
 
 from ape_retrieval.encode import atomic_json
@@ -176,25 +174,3 @@ def prepare(config, name):
         saved = construct(output, name, identity, rows)
     print(json.dumps({"benchmark": name, "processed_dir": str(output), **saved["counts"]}), flush=True)
     return output
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("acquire", "prepare"))
-    parser.add_argument("benchmark", choices=("nq", "squad", "propsearch", "all"))
-    parser.add_argument("--config", type=Path, default=Path("configs/benchmarks.json"))
-    args = parser.parse_args()
-    config = json.loads(args.config.read_text())
-    for name in config["datasets"] if args.benchmark == "all" else [args.benchmark]:
-        spec = config["datasets"][name]
-        if args.action == "acquire":
-            if name != "propsearch":
-                snapshot_download(spec["dataset_id"], repo_type="dataset", revision=spec["revision"],
-                                  allow_patterns=["README.md", *[p for paths in spec["splits"].values() for p in paths]],
-                                  local_dir=spec["raw_dir"], max_workers=2)
-        else:
-            prepare(config, name)
-
-
-if __name__ == "__main__":
-    main()

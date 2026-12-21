@@ -1,11 +1,13 @@
-"""Exact fixed-vector baselines for the frozen document benchmarks."""
+"""Encode and rank pinned dense baselines on the frozen benchmark inputs."""
 
-import gzip
+import argparse
 import hashlib
 from itertools import islice
 import json
+import math
 import os
 from pathlib import Path
+import shutil
 import time
 
 from ape.training.teacher import pool
@@ -14,63 +16,33 @@ import numpy as np
 import torch
 from transformers import AutoTokenizer, BertModel
 
-from ape_retrieval.benchmarks.receipts import historical_metric
-from ape_retrieval.benchmarks.data import json_lines, processed_location, write_line
 from ape_retrieval.benchmarks.encoding import segments
-from ape_retrieval.benchmarks.metrics import SUCCESS_KS, aggregate_splits
-from ape_retrieval.benchmarks.retrieval import relevant_ranks, top_positions
-from ape_retrieval.encode import atomic_json, sync_directory
-from ape_retrieval.model import configure_reference
+from ape_retrieval.benchmarks.metrics import SUCCESS_KS, aggregate_metrics
+from ape_retrieval.benchmarks.retrieval import document_ranking
+from ape_retrieval.benchmarks.receipts import commit_rank_block, saved_rows
+from ape_retrieval.benchmarks.ape_reference import SPLITS, read, require, verify_document_rows
+from ape_retrieval.encode import atomic_json
+from ape_retrieval.model import configure_reference, local_snapshot
 from ape_retrieval.propsearch import sha256
 
 
-DATASETS = ('nq', 'squad', 'propsearch')
 DIMENSION = 768
-MODEL_FILES = ['config.json', 'pytorch_model.bin', 'tokenizer.json', 'tokenizer_config.json',
-               'special_tokens_map.json', 'vocab.txt', 'README.md']
+CONFIG = Path("configs/dense-baselines.json")
+MODEL_NAMES = {"bge": "BGE-small", "simcse": "SimCSE", "contriever": "Contriever"}
 
 
-def acquire(config, output, should_stop):
-    for name, spec in config['baselines'].items():
-        if should_stop():
-            raise InterruptedError('Stopped before checkpoint acquisition')
-        directory = output / 'models' / name
-        if (directory / 'files.json').exists():
-            checkpoint(output, name, spec)
-            print(json.dumps({'stage': 'checkpoint', 'model': name, 'status': 'verified_local'}), flush=True)
-            continue
-        snapshot_download(spec['model_id'], revision=spec['revision'], local_dir=directory,
-                          allow_patterns=MODEL_FILES, max_workers=1)
-        receipt = directory / 'files.json'
-        files = {p.name: sha256(p) for p in sorted(directory.iterdir()) if p.is_file() and p != receipt}
-        if files.get('pytorch_model.bin') != spec['weights_sha256']:
-            raise ValueError(f'Official checkpoint hash mismatch for {name}')
-        atomic_json(receipt, files)
-        print(json.dumps({'stage': 'checkpoint', 'model': name, 'status': 'verified_download'}), flush=True)
-        should_stop(True)
-
-
-def checkpoint(output, name, spec):
-    directory = output / 'models' / name
-    receipt = directory / 'files.json'
-    weights = spec.get('weights_file', 'pytorch_model.bin')
-    if 'local_cache_dir' in spec:
-        checkpoint_dir = Path(spec['local_cache_dir']) / ('models--' + spec['model_id'].replace('/', '--'))
-        checkpoint_dir = checkpoint_dir / 'snapshots' / spec['revision']
-        files = {filename: sha256(checkpoint_dir / filename)
-                 for filename in [weights, *[f for f in MODEL_FILES if f != 'pytorch_model.bin']]}
-        if files[weights] != spec['weights_sha256']:
-            raise ValueError(f'Local checkpoint hash mismatch for {name}')
-        directory.mkdir(parents=True, exist_ok=True)
-        commit_manifest(receipt, files)
-        return checkpoint_dir
-    files = json.loads(receipt.read_text())
-    if files.get(weights) != spec['weights_sha256']:
-        raise ValueError(f'Checkpoint receipt differs from the pinned revision for {name}')
-    for filename, digest in files.items():
-        if sha256(directory / filename) != digest:
-            raise ValueError(f'Model or tokenizer file changed for {name}: {filename}')
-    return directory
+def model_snapshot(spec, *, download=False):
+    directory = local_snapshot(spec["model_id"], spec["revision"])
+    if download:
+        snapshot_download(spec["model_id"], revision=spec["revision"], cache_dir=".cache/huggingface",
+                          allow_patterns=[spec["weights_file"], "*.json", "vocab.txt", "README.md"], max_workers=1)
+    weights = spec["weights_file"]
+    if not (directory / weights).is_file():
+        raise ValueError(f'Missing weights for {spec["model_id"]} at {directory}')
+    require(sha256(directory / weights) == spec["weights_sha256"],
+            f'Weight SHA-256 differs for {spec["model_id"]} at {directory}')
+    files = {path.name: sha256(path) for path in directory.iterdir() if path.is_file()}
+    return directory, files
 
 
 def load_encoder(directory, device):
@@ -117,32 +89,6 @@ def encode_texts(model, tokenizer, texts, spec, batch_size, device):
     return ordered.cpu().numpy(), offsets
 
 
-def source_paths(config):
-    """Open the established benchmark caches read-only and verify their inputs."""
-    suite = json.loads(Path(config['retrieval']['config']).read_text())
-    paths, sources = {}, {}
-    for dataset in DATASETS:
-        path, identity = processed_location(suite, dataset)
-        manifest = json.loads((path / 'manifest.json').read_text())
-        if manifest['source'] != identity:
-            raise ValueError(f'Processed dataset identity changed for {dataset}')
-        if any(sha256(path / name) != digest for name, digest in manifest['files'].items()):
-            raise ValueError(f'Processed dataset files changed for {dataset}')
-        paths[dataset] = path
-        sources[dataset] = {'path': str(path), 'manifest_sha256': sha256(path / 'manifest.json')}
-    return paths, sources
-
-
-def benchmark_text_index(paths):
-    positions, ids = {}, {}
-    for dataset, path in paths.items():
-        ids[dataset] = {}
-        for part, id_key, text_key in [('corpus', 'document_id', 'text'), ('queries', 'query_id', 'query')]:
-            ids[dataset][part] = {row[id_key]: positions.setdefault(row[text_key], len(positions))
-                                  for row in json_lines(path / f'{part}.jsonl')}
-    return positions, ids
-
-
 def text_index_hash(texts):
     digest = hashlib.sha256()
     for text in texts:
@@ -181,12 +127,12 @@ def validate_vector_blocks(directory, state, total, dimension=DIMENSION):
     return cursor
 
 
-def encode_index(config, directory, texts, identity, name, model_dir, should_stop):
+def encode_index(config, directory, texts, identity, name, model_dir, should_stop, *, checkpoint_files=None):
     spec = config['baselines'][name]
     settings = config['retrieval']
     dimension = spec.get('dimension', DIMENSION)
     row_bytes = dimension * np.dtype(np.float32).itemsize
-    receipt = Path(config['runs_dir']) / 'models' / name / 'files.json' if 'local_cache_dir' in spec else model_dir / 'files.json'
+    receipt = model_dir / 'files.json' if checkpoint_files is None else checkpoint_files
     device_name = settings.get('device', 'cuda')
     directory.mkdir(parents=True, exist_ok=True)
     commit_manifest(directory / 'manifest.json', {'model': spec, 'rows': len(texts), 'identity': identity,
@@ -250,127 +196,198 @@ def report_progress(name, stage, completed, total, resumed, started):
 
 def open_vectors(directory):
     manifest = json.loads((directory / 'manifest.json').read_text())
-    if manifest.get('format') == 'dense-benchmark-partition-v1':
-        total, dimension = manifest['vectors'], manifest['dimension']
-        for name in ('vectors.f32', 'global-rows.u32', 'ids.json.gz', 'segments.json'):
-            if sha256(directory / name) != manifest['files'][name]:
-                raise ValueError(f'Frozen partition checksum differs: {name}')
-        if (directory / 'vectors.f32').stat().st_size != total * dimension * 4:
-            raise ValueError('Frozen partition vector size differs')
-    else:
-        progress = json.loads((directory / 'progress.json').read_text())
-        total = manifest['rows']
-        dimension = manifest.get('model', {}).get('dimension', DIMENSION)
-        if progress['status'] != 'COMPLETED':
-            raise ValueError('Baseline embeddings are incomplete')
-        validate_vector_blocks(directory, progress, total, dimension)
+    progress = json.loads((directory / 'progress.json').read_text())
+    total, dimension = manifest['rows'], manifest['model'].get('dimension', DIMENSION)
+    if progress['status'] != 'COMPLETED':
+        raise ValueError('Baseline embeddings are incomplete')
+    validate_vector_blocks(directory, progress, total, dimension)
     shape = (total, dimension)
     return np.memmap(directory / 'vectors.f32', mode='r', dtype=np.float32, shape=shape) if total else np.empty(shape, dtype=np.float32)
 
 
-def write_rank_block(path, rows):
-    temporary = path.with_suffix('.tmp')
-    with gzip.open(temporary, 'wt', encoding='utf-8', compresslevel=1) as stream:
-        for row in rows:
-            write_line(stream, row)
-    with temporary.open('rb') as stream:
-        os.fsync(stream.fileno())
-    temporary.replace(path)
-    sync_directory(path.parent)
+def text_positions(corpus, queries, propositions):
+    """Deduplicate encoded text while keeping every candidate's identity."""
+    texts = dict.fromkeys(text for _, text in corpus) if propositions is None else dict.fromkeys(
+        text for values in propositions.values() for _, text in values)
+    texts.update(dict.fromkeys(row["query"] for row in queries))
+    return {text: i for i, text in enumerate(texts)}
 
 
-def rank_dataset(config, directory, source, dataset, name, vectors, ids, embedding_identity, device, should_stop):
-    settings = config['retrieval']
-    rule = config['baselines'][name]['score']
-    folder = directory / dataset
-    folder.mkdir(parents=True, exist_ok=True)
-    commit_manifest(folder / 'manifest.json', {'encoding': embedding_identity,
-        'processed_manifest_sha256': sha256(source / 'manifest.json'), 'rule': rule, 'ks': settings['ks'],
-        'success_ks': list(SUCCESS_KS),
-        'query_batch_size': settings['scoring_query_batch_size'],
-        'dense_ranking_source_sha256': sha256(Path(__file__)),
-        'ranking_source_sha256': sha256(Path(__file__).with_name('retrieval.py')),
-        'metrics_source_sha256': sha256(Path(__file__).with_name('metrics.py')),
-        'tie_rule': 'descending FP32 score then ascending canonical document ID',
-        'top_corpus_indices': 'zero-based positions in the immutable processed corpus.jsonl'})
-    state_path = folder / 'progress.json'
-    state = json.loads(state_path.read_text()) if state_path.exists() else {'completed': 0, 'blocks': [], 'status': 'RUNNING'}
-    start = 0
-    for block in state['blocks']:
-        if (block['start'] != start or block['stop'] <= start or block['stop'] > len(ids['queries'])
-                or sha256(folder / block['file']) != block['sha256']):
-            raise ValueError('Invalid committed ranking block')
-        start = block['stop']
-    if state['completed'] != start:
-        raise ValueError('Ranking cursor mismatch')
-    if state['status'] == 'COMPLETED':
-        if start != len(ids['queries']) or sha256(historical_metric(folder / 'metrics.json')) != state['metrics_sha256']:
-            raise ValueError('Completed ranking no longer matches its receipt')
+def rank_rows(vectors, positions, corpus, queries, propositions, rule, settings, device, should_stop):
+    if propositions is not None:
+        for query in queries:
+            document = query["document_id"]
+            ids, texts = zip(*propositions[document], strict=True)
+            scores = vectors[[positions[text] for text in texts]] @ vectors[positions[query["query"]]]
+            require(np.isfinite(scores).all(), "Nonfinite proposition ranking score")
+            yield {"query_id": query["query_id"], "document_id": document,
+                   "ranked_ids": [ids[i] for i in np.lexsort((ids, -scores))]}
         return
-    doc_ids = list(ids['corpus'])
-    doc_positions = {doc_id: index for index, doc_id in enumerate(doc_ids)}
-    tie_priority = np.empty(len(doc_ids), dtype=np.int64)
-    tie_priority[np.argsort(doc_ids)] = np.arange(len(doc_ids))
-    corpus = torch.from_numpy(vectors[list(ids['corpus'].values())]).to(device)
-    queries = islice(json_lines(source / 'queries.jsonl'), start, None)
-    resumed, started = start, time.monotonic()
-    batch_size = settings['scoring_query_batch_size']
-    while block_rows := list(islice(queries, settings['ranking_checkpoint_queries'])):
+
+    ids, texts = zip(*corpus, strict=True)
+    by_id = {key: i for i, key in enumerate(ids)}
+    ties = np.empty(len(ids), dtype=np.int64)
+    ties[np.argsort(ids)] = np.arange(len(ids))
+    documents = torch.from_numpy(vectors[[positions[text] for text in texts]]).to(device)
+    width = settings["scoring_query_batch_size"]
+    for start in range(0, len(queries), width):
         if should_stop():
-            raise InterruptedError('Stopped before the next ranking block')
-        predictions = []
-        for offset in range(0, len(block_rows), batch_size):
-            rows = block_rows[offset:offset + batch_size]
-            eligible = [row for row in rows if row['positive_ids']]
-            query_values = vectors[[ids['queries'][row['query_id']] for row in eligible]]
-            scores = iter((torch.from_numpy(query_values).to(device) @ corpus.T).cpu().numpy())
-            for row in rows:
-                result = {'positive_ranks': [], 'top_corpus_indices': []}
-                if row['positive_ids']:
-                    values = next(scores)
-                    if not np.isfinite(values).all():
-                        raise ValueError('Nonfinite baseline retrieval scores')
-                    positives = [doc_positions[p] for p in row['positive_ids']]
-                    result = {'positive_ranks': relevant_ranks(values, positives, tie_priority),
-                              'top_corpus_indices': top_positions(values, tie_priority, max(settings['ks'])).tolist()}
-                predictions.append({'query_id': row['query_id'], 'split': row['split'],
-                                    'aggregations': {rule: result}})
-        stop = start + len(predictions)
-        path = folder / f'queries-{start:09d}.jsonl.gz'
-        write_rank_block(path, predictions)
-        state['blocks'].append({'start': start, 'stop': stop, 'file': path.name, 'sha256': sha256(path)})
-        state['completed'] = start = stop
-        atomic_json(state_path, state)
-        report_progress(name, f'{dataset}_ranking', stop, len(ids['queries']), resumed, started)
-        should_stop(True)
-    if start != len(ids['queries']):
-        raise ValueError('Ranked coverage differs from the processed query population')
-    predictions = (row for block in state['blocks'] for row in json_lines(folder / block['file']))
-    metrics_path = folder / 'metrics.json'
-    atomic_json(metrics_path, {'recall_ks': SUCCESS_KS, 'success_ks': SUCCESS_KS,
-        'by_split': aggregate_splits(predictions, (rule,), SUCCESS_KS, success_ks=SUCCESS_KS)})
-    state.update(status='COMPLETED', metrics_sha256=sha256(metrics_path))
-    atomic_json(state_path, state)
+            raise InterruptedError("Stopped before the next scoring batch")
+        chunk = queries[start:start + width]
+        inputs = torch.from_numpy(vectors[[positions[q["query"]] for q in chunk]]).to(device)
+        for query, values in zip(chunk, (inputs @ documents.T).cpu().numpy(), strict=True):
+            positives = [by_id[key] for key in query["positive_ids"]]
+            ranking = document_ranking(values, positives, ids, ties)
+            yield {"query_id": query["query_id"], "split": query["split"], "aggregations": {rule: ranking}}
 
 
-def run_dense(config, output, action, name, should_stop):
-    paths, sources = source_paths(config)
-    text_positions, ids = benchmark_text_index(paths)
-    model_dir = checkpoint(output, name, config['baselines'][name])
-    receipt = output / 'models' / name / 'files.json'
-    output = output / 'retrieval' / name
-    encoding = output / 'encoding'
-    if action == 'encode':
-        encode_index(config, encoding, list(text_positions), sources, name, model_dir, should_stop)
+def replay_metrics(rows, benchmark, corpus, queries, propositions, rule, groups, labels):
+    if propositions is None:
+        verify_document_rows(rows, queries, {key for key, _ in corpus}, benchmark, rules=(rule,))
+        return aggregate_metrics([row["aggregations"][rule] for row in rows], SUCCESS_KS, success_ks=SUCCESS_KS)
+
+    from ape_retrieval.benchmarks.evaluation_replay import normalize_support
+    from ape_retrieval.supportqa.diagnostics import support_metrics
+
+    values = {}
+    require(len(rows) == len(queries), "Incomplete SupportQA dense rank population")
+    for row, query in zip(rows, queries, strict=True):
+        qid, context = query["query_id"], query["document_id"]
+        ids = {key for key, _ in propositions[context]}
+        ranked = row["ranked_ids"]
+        require((row["query_id"], row["document_id"]) == (qid, context)
+                and len(ranked) == len(ids) and set(ranked) == ids, f"Invalid dense evidence ranks: {qid}")
+        if labels[qid]["support_sets"]:
+            result = support_metrics(labels[qid]["support_sets"], {p: p for p in ids}, ranked, SUCCESS_KS)
+            values[qid] = result["best_sufficient_set_per_metric"]
+    return {key: normalize_support({"queries": len(qids), "metrics": {
+        metric: math.fsum(values[qid][metric] for qid in qids) / len(qids)
+        for metric in values[qids[0]] if metric != "completion_rank"}}) for key, qids in groups.items()}
+
+
+def checked_arm(folder, benchmark, name, inputs, groups):
+    spec = read(CONFIG)["baselines"][name]
+    digest, corpus, queries, labels, propositions, _ = inputs
+    identity = read(folder / "identity.json")
+    receipt = read(folder / "arm.json")
+    require(identity["model"] == spec and identity["input_sha256"] == digest
+            and identity["benchmark"] == benchmark and identity["precision"] == "FP32; TF32 off"
+            and identity["model_files"][spec["weights_file"]] == spec["weights_sha256"]
+            and identity["rank_policy"] == "native query; descending score then ascending candidate ID",
+            f"Dense arm identity differs: {folder}")
+    for path, expected in receipt.items():
+        require(path in ("identity.json", "metrics.json", "ranks/progress.json")
+                and sha256(folder / path) == expected, f"Dense arm artifact differs: {folder / path}")
+    require(set(receipt) == {"identity.json", "metrics.json", "ranks/progress.json"}, "Incomplete dense arm receipt")
+    metrics = replay_metrics(saved_rows(folder / "ranks"), benchmark, corpus, queries, propositions,
+                             spec["score"], groups, labels)
+    require(metrics == read(folder / "metrics.json"), f"Dense metric replay differs: {folder}")
+    return metrics, identity["device"]
+
+
+def evaluate(command, benchmark, name, folder, requested):
+    from ape_retrieval.benchmarks.ape_evaluation import configure_device, fresh_inputs
+    from ape_retrieval.benchmarks.runtime import run_context
+    from ape_retrieval.supportqa.release import frozen_scoring
+
+    view = frozen_scoring() if benchmark == "supportqa" else None
+    groups = view["cohort"]["groups"] if view else None
+    inputs = fresh_inputs(benchmark, scoring_view=view)
+    if command == "verify":
+        checked_arm(folder, benchmark, name, inputs, groups)
+        print(f"Verified {name}/{benchmark}")
         return
-    manifest = json.loads((encoding / 'manifest.json').read_text())
-    if (manifest['text_index_sha256'] != text_index_hash(text_positions)
-            or manifest['identity'] != sources or manifest['model'] != config['baselines'][name]
-            or manifest['checkpoint_files_sha256'] != sha256(receipt)
-            or manifest.get('device', 'cuda') != config['retrieval'].get('device', 'cuda')):
-        raise ValueError('Benchmark text/vector identity changed')
-    vectors = open_vectors(encoding)
-    device = configure_reference(json.loads(Path(config['reference']).read_text()), config['retrieval'].get('device', 'cuda'))
-    identity = {f: sha256(encoding / f) for f in ('manifest.json', 'progress.json')}
-    for dataset in DATASETS:
-        rank_dataset(config, output, paths[dataset], dataset, name, vectors, ids[dataset], identity, device, should_stop)
+    root = Path("runs/fresh-evaluation").resolve()
+    require(folder.resolve().is_relative_to(root) and folder.resolve() != root,
+            "Put dense output under runs/fresh-evaluation")
+    require(not any((folder / name).is_symlink() for name in ("encoding", "ranks", "encoding/vectors.f32")),
+            "Dense scratch and rank paths must be local to the arm")
+    config = read(CONFIG)
+    spec = config["baselines"][name]
+    settings = config["retrieval"]
+    settings["device"] = requested
+    limits = read("configs/benchmarks.json")["limits"]
+    limits["storage_bytes"] = 6 * 2**30
+    budget = {"runs_dir": str(folder), "storage_roots": [str(folder)],
+              "exclusive_allocated_storage": True, "limits": limits}
+    digest, corpus, queries, labels, propositions, reference = inputs
+    with run_context(folder, budget, None, until_complete=True) as should_stop:
+        if (folder / "arm.json").is_file():
+            _, device = checked_arm(folder, benchmark, name, inputs, groups)
+            require(device == requested, "Dense arm device differs")
+            if command == "reclaim":
+                vectors_file = folder / "encoding/vectors.f32"
+                if vectors_file.is_file():
+                    vectors_file.unlink()
+                    print(f"Released verified dense scratch vectors: {folder}")
+            return
+        require(command != "reclaim", "Verify and commit the dense arm before reclaiming vectors")
+        model, files = model_snapshot(spec)
+        positions = text_positions(corpus, queries, propositions)
+        identity = {"model": spec, "model_files": files, "input_sha256": digest, "benchmark": benchmark,
+                    "device": requested, "precision": "FP32; TF32 off", "ranking_settings": settings,
+                    "rank_policy": "native query; descending score then ascending candidate ID",
+                    "source_sha256": sha256(Path(__file__))}
+        commit_manifest(folder / "identity.json", identity)
+        commit_manifest(folder / "model-files.json", files)
+        encoding = folder / "encoding"
+        device = configure_device(reference["reference"], requested)
+        if command == "encode":
+            vector_file = encoding / "vectors.f32"
+            remaining = max(0, len(positions) * spec["dimension"] * 4 -
+                            (vector_file.stat().st_size if vector_file.is_file() else 0))
+            require(shutil.disk_usage(folder).free - remaining >= limits["minimum_free_disk_bytes"],
+                    "Dense encoding would cross the free-disk reserve")
+            encode_index(config, encoding, list(positions), identity, name, model, should_stop,
+                         checkpoint_files=folder / "model-files.json")
+            return
+        manifest = read(encoding / "manifest.json")
+        require(manifest["identity"] == identity and manifest["text_index_sha256"] == text_index_hash(positions)
+                and manifest["checkpoint_files_sha256"] == sha256(folder / "model-files.json"),
+                "Dense encoding identity changed")
+        vectors = open_vectors(encoding)
+        ranks = folder / "ranks"
+        ranks.mkdir(exist_ok=True)
+        progress = ranks / "progress.json"
+        blocks = read(progress) if progress.is_file() else []
+        cursor = len(saved_rows(ranks)) if progress.is_file() else 0
+        started = time.monotonic()
+        width = settings["ranking_checkpoint_queries"]
+        if cursor < len(queries):
+            stream = rank_rows(vectors, positions, corpus, queries[cursor:], propositions, spec["score"],
+                               settings, device, should_stop)
+            while not should_stop() and (rows := list(islice(stream, width))):
+                commit_rank_block(ranks, blocks, rows)
+                report_progress(name, f"{benchmark}_ranking", blocks[-1]["stop"], len(queries), cursor, started)
+                should_stop(True)
+        if should_stop():
+            raise InterruptedError("Stopped before dense rank verification")
+        metrics = replay_metrics(saved_rows(ranks), benchmark, corpus, queries, propositions,
+                                 spec["score"], groups, labels)
+        atomic_json(folder / "metrics.json", metrics)
+        atomic_json(folder / "arm.json", {file: sha256(folder / file)
+                    for file in ("identity.json", "metrics.json", "ranks/progress.json")})
+        checked_arm(folder, benchmark, name, inputs, groups)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    steps = parser.add_subparsers(dest="command", required=True)
+    acquire = steps.add_parser("acquire")
+    acquire.add_argument("model", choices=MODEL_NAMES)
+    for command in ("encode", "rank", "verify", "reclaim"):
+        step = steps.add_parser(command)
+        step.add_argument("benchmark", choices=(*SPLITS, "supportqa"))
+        step.add_argument("--model", choices=MODEL_NAMES, required=True)
+        step.add_argument("--output", type=Path, required=True)
+        step.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    args = parser.parse_args()
+    if args.command == "acquire":
+        directory, _ = model_snapshot(read(CONFIG)["baselines"][args.model], download=True)
+        print(f"Verified {args.model} at {directory}")
+    else:
+        evaluate(args.command, args.benchmark, args.model, args.output, args.device)
+
+
+if __name__ == "__main__":
+    main()

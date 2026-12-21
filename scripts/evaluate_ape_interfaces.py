@@ -1,4 +1,4 @@
-"""Evaluate and replay the four APE benchmark configurations."""
+"""Encode, rank and verify APE benchmark arms."""
 
 from ape_retrieval.benchmarks.ape_evaluation import main
 

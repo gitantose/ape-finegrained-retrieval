@@ -29,9 +29,3 @@ drive-transfer/
 *.parquet
 *.jsonl
 *.jsonl.gz
-
-# Local SupportQA review interface and queue instructions.
-/scripts/review_supportqa.py
-/scripts/review_supportqa.html
-/tests/test_supportqa_review_gui.py
-/docs/supportqa-annotation/README.md

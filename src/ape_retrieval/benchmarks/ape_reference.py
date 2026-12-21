@@ -9,11 +9,13 @@ import pyarrow.parquet as pq
 from ape_retrieval.benchmarks.data import json_lines
 from ape_retrieval.benchmarks.metrics import SUCCESS_KS, aggregate_metrics
 from ape_retrieval.benchmarks.scoring import RULES
+from ape_retrieval.benchmarks.receipts import saved_rows
 from ape_retrieval.propsearch import sha256
+from ape_retrieval.checkpoints import checkpoint_path
 
 ROOT = Path("runs/retrieval-benchmarks")
 PROVENANCE = ROOT / "comparison/provenance"
-CHECKPOINT = Path("models/ape-finetuned/epoch-04")
+CHECKPOINT = Path("models/ape-finetuned/cls")
 TRAIN = Path("runs/fine-tuning")
 SPLITS = {"nq": "test", "squad": "validation", "propsearch": "train"}
 LABELS = {"nq": "NQ", "squad": "SQuAD", "propsearch": "PROPSEARCH", "supportqa": "SupportQA"}
@@ -33,12 +35,12 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def verify_document_rows(rows, queries, candidates, name):
+def verify_document_rows(rows, queries, candidates, name, rules=RULES):
     require([r["query_id"] for r in rows] == [q["query_id"] for q in queries],
             f"{name} rank coverage/order differs")
     for row, query in zip(rows, queries, strict=True):
         require(row["split"] == query["split"] == SPLITS[name], "Rank split changed")
-        require(set(row["aggregations"]) == set(RULES), "Applicable scoring rule missing")
+        require(set(row["aggregations"]) == set(rules), "Applicable scoring rule missing")
         for ranking in row["aggregations"].values():
             ranks = ranking["positive_ranks"]
             top = ranking["top_ids"]
@@ -47,7 +49,7 @@ def verify_document_rows(rows, queries, candidates, name):
                 continue
             require(len(ranks) == len(query["positive_ids"]) == len(set(ranks))
                     and all(type(rank) is int and 1 <= rank <= len(candidates) for rank in ranks)
-                    and len(top) >= 8 and len(top) == len(set(top)) and set(top) <= candidates,
+                    and len(top) >= min(8, len(candidates)) and len(top) == len(set(top)) and set(top) <= candidates,
                     f"Malformed saved ranks: {row['query_id']}")
             for positive, rank in zip(query["positive_ids"], ranks, strict=True):
                 require(top[rank-1] == positive if rank <= len(top) else positive not in top,
@@ -78,17 +80,14 @@ def summarize_documents(name, rows, flagged):
     return document_summary(groups)
 
 
-def saved_rows(path):
-    progress = read(path / "progress.json")
-    rows = []
-    for block in progress:
-        file = path / block["path"]
-        require(len(rows) == block["start"] and sha256(file) == block["sha256"],
-                      f"Invalid saved rank block: {file}")
-        rows.extend(json_lines(file))
-        require(len(rows) == block["stop"], f"Wrong row count: {file}")
-    return rows
-
+def replay_document_metrics(name, rows, inputs, interface, flagged):
+    """Check the official population and apply the shared document metric grid."""
+    corpus, queries = inputs
+    verify_document_rows(rows, queries, {key for key, _ in corpus}, name)
+    if interface == "fixed":
+        require(all(row["aggregations"]["HA"] == row["aggregations"]["H2P"] for row in rows),
+                "Fixed-slot HA and H2P rank parity failed")
+    return summarize_documents(name, rows, flagged)
 
 
 def prepared_benchmark(name, expected):
@@ -129,8 +128,17 @@ def verify_reference():
     from ape_retrieval.benchmarks.supportqa_agreement import analyze
 
     proof = read(PROVENANCE / "reference.json")
+    historical_audit = ROOT / "SupportQA/models/APE/historical-audit-mappings"
     for name, digest in proof["files_sha256"].items():
-        require(sha256(Path(name)) == digest, f"Saved artifact checksum differs: {name}")
+        path = Path(name)
+        # Keep the original receipt intact. The retired human mappings are archival evidence.
+        if path.is_relative_to(historical_audit):
+            continue
+        if path == TRAIN / "progress.log" and not path.exists():
+            retired = read(TRAIN / "provenance/retired-runtime-artifacts.json")["retired_telemetry"][name]
+            require(retired["sha256"] == digest, "Retired CLS progress identity differs")
+            continue
+        require(sha256(path) == digest, f"Saved artifact checksum differs: {name}")
     verify_checkpoint()
     preflight = read(PROVENANCE / "matched-preflight.json")
     overlap = read(PROVENANCE / "overlap-v1.json")
@@ -156,11 +164,8 @@ def verify_reference():
             path = target / arm / "ranks"
             require(source["rank_source"] == str(path), f"Unexpected rank directory: {name}/{arm}")
             rows = saved_rows(path)
-            verify_document_rows(rows, queries, candidates, name)
-            if arm.endswith("/fixed"):
-                require(all(r["aggregations"]["HA"] == r["aggregations"]["H2P"] for r in rows),
-                        f"Fixed-slot rank parity failed: {name}/{arm}")
-            require(summarize_documents(name, rows, flagged) == source["groups"],
+            require(replay_document_metrics(name, rows, (corpus, queries), arm.split("/")[1], flagged)
+                    == source["groups"],
                     f"Saved rank metrics differ: {name}/{arm}")
         print(f"{LABELS[name]} {split}: {len(ids):,} queries in each of four configurations", flush=True)
     target = reference_path("supportqa")

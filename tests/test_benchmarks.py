@@ -13,12 +13,53 @@ import torch
 from ape import APEScore
 
 from ape_retrieval.benchmarks.data import construct, json_lines
-from ape_retrieval.benchmarks.encoding import segments, tokenizer_from_reference, encode, verify_shards
-from ape_retrieval.benchmarks.retrieval import relevant_ranks, top_positions, load_vectors, retrieve
+from ape_retrieval.benchmarks.encoding import segments, tokenizer_from_reference, verify_shards
+from ape_retrieval.benchmarks.retrieval import relevant_ranks, top_positions
 from ape_retrieval.benchmarks.scoring import block_scores, ExactScorer
 from ape_retrieval.benchmarks.metrics import SUCCESS_KS, query_metrics, aggregate_metrics
 from ape_retrieval.model import configure_reference
 from ape_retrieval.benchmarks.runtime import run_context
+
+
+class HeldOutTests(unittest.TestCase):
+    def test_explicit_checkpoint_rejects_mismatched_weights(self):
+        from ape_retrieval.checkpoints import checkpoint_identity
+        from ape_retrieval.propsearch import sha256
+
+        with tempfile.TemporaryDirectory() as temporary:
+            checkpoint = Path(temporary)
+            weights = checkpoint / "model.safetensors"
+            weights.write_bytes(b"fixture weights")
+            (checkpoint / "config.json").write_text("{}")
+            digest = sha256(weights)
+            self.assertEqual(checkpoint_identity(checkpoint, digest)["model_sha256"], digest)
+            weights.write_bytes(b"other weights")
+            with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
+                checkpoint_identity(checkpoint, digest)
+
+    def test_corpus_sharing_preserves_checkpoint_and_input_identity(self):
+        from ape_retrieval.benchmarks.ape_evaluation import cache_specs
+
+        native = {"interface": "native", "model_sha256": "weights", "input_sha256": "input"}
+        fixed = {**native, "interface": "fixed"}
+        corpus, queries = cache_specs(native, 5, 3, shared=True)
+        other_corpus, other_queries = cache_specs(fixed, 5, 3, shared=True)
+        self.assertEqual(corpus, other_corpus)
+        self.assertNotEqual(queries, other_queries)
+        for key in ("model_sha256", "input_sha256"):
+            self.assertNotEqual(corpus, cache_specs({**native, key: "different"}, 5, 3, shared=True)[0])
+
+    def test_reference_equals_context_matches_any_answer_literally(self):
+        from ape_retrieval.benchmarks.evaluation_replay import exact_exclusions
+
+        context = "Same text."
+        queries = [
+            {"query_id": "exact", "document_id": "a", "answers": ["different", context]},
+            {"query_id": "space", "document_id": "a", "answers": [context + " "]},
+            {"query_id": "case", "document_id": "a", "answers": [context.lower()]},
+            {"query_id": "empty", "document_id": "a", "answers": []},
+        ]
+        self.assertEqual(exact_exclusions(queries, {"a": context}), ["exact"])
 
 
 class ContinuationTests(unittest.TestCase):
@@ -203,74 +244,109 @@ class FixtureEncoder:
 
 
 class EncodingRecoveryTests(unittest.TestCase):
-    def test_ranking_resume_and_saved_metrics(self):
+    def test_fresh_arm_to_comparison_without_historical_receipts(self):
+        from types import SimpleNamespace
+        from ape_retrieval.benchmarks import ape_evaluation as evaluator
+        from ape_retrieval.benchmarks.fresh_report import generate
+        from ape_retrieval.benchmarks import dense
+
         reference = json.loads(Path("configs/reference.json").read_text())
-        fixture = FixtureEncoder()
-        fixture.tokenizer = tokenizer_from_reference(reference)
-        fixture.requires_grad_ = lambda enabled: fixture
-        config = {"device": "cpu", "segmentation": "punctuation-newline-offset-windows-v1",
-                  "encoding_shard_documents": 2, "scoring_block_slots": 16384,
-                  "ranking_checkpoint_queries": 1, "query_batch_size": 1, "ks": [1, 5, 10, 20]}
-        rows = [{"id": str(i), "context": text, "question": "Where?", "answers": {"text": ["Rome"], "answer_start": [0]}}
-                for i, text in enumerate(("Rome is in Italy.", "Rome is a city.", "Rome has a river."))]
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            processed = root / "data"
-            construct(processed, "squad", {}, {"test": rows})
-            run = root / "run"
-            with patch("ape_retrieval.benchmarks.encoding.load_model", return_value=fixture):
-                encode(config, processed, reference, run / "encoding", lambda: False)
-            def stop():
-                progress = run / "retrieval/progress.json"
-                return progress.exists() and json.loads(progress.read_text())["processed_queries"] >= 2
-            partial = retrieve(config, processed, run, reference, stop)
-            self.assertEqual(partial["status"], "stopped")
-            self.assertEqual(partial["processed_queries"], 2)
-            complete = retrieve(config, processed, run, reference, lambda: False)
-            self.assertEqual(complete["status"], "complete")
-            self.assertEqual(complete["processed_queries"], 3)
-            metrics = json.loads((run / "retrieval/metrics.json").read_text())
-            self.assertAlmostEqual(metrics["by_split"]["test"]["HA"]["metrics"]["MRR"], (1 + .5 + 1/3) / 3)
-            first = run / "retrieval" / complete["blocks"][0]["file"]
-            first.write_text("corrupt")
-            with self.assertRaisesRegex(ValueError, "Invalid committed"):
-                retrieve(config, processed, run, reference, lambda: False)
+        model = FixtureEncoder()
+        model.tokenizer = tokenizer_from_reference(reference)
+        fixture_encode = model.encode
+        model.encode = lambda texts, **kwargs: fixture_encode(texts, **kwargs)[0]
+        corpus = [(str(i), f"Document number {i}.") for i in range(8)]
+        queries = [{"query_id": "q1", "query": "Where?", "split": "test", "positive_ids": ["0"]}]
+        identity = {"reference": reference, "overlap_query_ids": {}}
+        inputs = ("fixture manifest", corpus, queries, None, None, identity)
+        scratch = Path("runs/fresh-evaluation")
+        if not scratch.exists():
+            if not scratch.parent.exists():
+                self.addCleanup(scratch.parent.rmdir)
+            scratch.mkdir(parents=True)
+            self.addCleanup(scratch.rmdir)
+        with tempfile.TemporaryDirectory(prefix="fixture-", dir=scratch) as temp:
+            suite = Path(temp)
+            out = suite / "comparison"
+            checkpoint = suite / "checkpoint"
+            checkpoint.mkdir()
+            (checkpoint / "model.safetensors").write_bytes(b"fixture weights")
+            (checkpoint / "config.json").write_text("{}")
+            digest = evaluator.sha256(checkpoint / "model.safetensors")
+            vector = evaluator.torch.zeros((1, 384))
+            vector[0, 6] = 1
+            with (patch.object(evaluator, "fresh_inputs", return_value=inputs),
+                  patch.object(evaluator, "models", return_value=model),
+                  patch.object(evaluator, "read_query", return_value=vector)):
+                for name in ("pretrained", "hinge"):
+                    for mode in ("native", "fixed"):
+                        args = SimpleNamespace(benchmark="nq", model="pretrained" if name == "pretrained" else "local",
+                            checkpoint=None if name == "pretrained" else checkpoint,
+                            checkpoint_sha256=None if name == "pretrained" else digest,
+                            corpus_cache=suite / name / "nq/shared/corpus", interface=mode, device="cpu",
+                            output=suite / name / "nq" / mode)
+                        for args.command in ("encode", "rank"):
+                            evaluator.execute(args)
+                spec = dense.read(dense.CONFIG)["baselines"]["bge"]
+                model_files = {spec["weights_file"]: spec["weights_sha256"]}
+                fake_model = SimpleNamespace(config=SimpleNamespace(hidden_size=384, max_position_embeddings=512))
+
+                def fake_encode(_model, _tokenizer, texts, _spec, _batch_size, _device):
+                    vectors = np.zeros((len(texts), 384), dtype=np.float32)
+                    vectors[:, 0] = 1
+                    return vectors, [[(0, len(text))] for text in texts]
+
+                arm = suite / "dense/bge/nq"
+                with (patch.object(dense, "model_snapshot", return_value=(checkpoint, model_files)),
+                      patch.object(dense, "load_encoder", return_value=(fake_model, None)),
+                      patch.object(dense, "encode_texts", side_effect=fake_encode)):
+                    for phase in ("encode", "rank", "verify", "reclaim", "verify"):
+                        dense.evaluate(phase, "nq", "bge", arm, "cpu")
+                    self.assertFalse((arm / "encoding/vectors.f32").exists())
+                generate(suite, out, verify=False)
+                for name in ("pretrained", "hinge"):
+                    evaluator.reclaim_fresh_vectors(suite / name / "nq")
+                generate(suite, out, verify=True)
+            data = json.loads((out / "results.json").read_text())
+            self.assertEqual(len(data["arm_receipts_sha256"]), 4)
+            self.assertEqual(data["fresh_dense_documents"][0]["metrics"]["MRR"], 1.0)
+            self.assertIn("Fresh external baselines", (out / "report.md").read_text())
+            self.assertEqual(set(data["matched"]["nq"]["fixed/H2P"]), {"pretrained", "hinge"})
+            self.assertIn("Hinge vs Pretrained APE", (out / "summary.md").read_text())
 
     def test_flat_vectors_recovery_identity_and_corruption(self):
         reference = json.loads(Path("configs/reference.json").read_text())
         fixture = FixtureEncoder()
         fixture.tokenizer = tokenizer_from_reference(reference)
         fixture.requires_grad_ = lambda enabled: fixture
-        config = {"device": "cpu", "segmentation": "punctuation-newline-offset-windows-v1", "encoding_shard_documents": 2}
-        rows = [{"id": str(i), "context": text, "question": "Where?", "answers": {"text": ["Rome"], "answer_start": [0]}}
-                for i, text in enumerate(("Rome is in Italy.", "Rome is a city.", "Rome has a river."))]
+        from ape_retrieval.benchmarks import ape_evaluation as evaluate
+
+        encode = fixture.encode
+        fixture.encode = lambda texts, **kwargs: encode(texts, **kwargs)[0]
+        rows = [(str(i), text) for i, text in enumerate(("Rome is in Italy.", "Rome is a city.", "Rome has a river."))]
+        identity = {"model": "fixture"}
+        device = torch.device("cpu")
+        batches = evaluate.batches
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            processed = root / "data"
-            construct(processed, "squad", {}, {"test": rows})
-            with patch("ape_retrieval.benchmarks.encoding.load_model", return_value=fixture):
-                full = encode(config, processed, reference, root / "full", lambda: False)
-                calls = []
-                def stop():
-                    calls.append(1)
-                    return len(calls) >= 3
-                stopped = encode(config, processed, reference, root / "resume", stop)
-                self.assertEqual(stopped["status"], "stopped")
-                # Uncommitted binary tail is recoverable without changing committed vectors.
-                with (root / "resume/corpus.f32").open("ab") as stream:
+            with (patch.object(evaluate, "phase"), patch.object(evaluate, "guard", return_value={}),
+                  patch.object(evaluate, "batches", side_effect=lambda values, n: batches(values, min(n, 2)))):
+                expected = evaluate.encode_rows(rows, root / "full", fixture, device, "document", identity, "nq")
+                with patch.object(evaluate, "guard", side_effect=[{}, {}, InterruptedError]):
+                    with self.assertRaises(InterruptedError):
+                        evaluate.encode_rows(rows, root / "resume", fixture, device, "document", identity, "nq")
+                with (root / "resume/data.f32").open("ab") as stream:
                     stream.write(b"orphan")
-                resumed = encode(config, processed, reference, root / "resume", lambda: False)
-            self.assertEqual(resumed["status"], "complete")
-            for split in ("corpus", "queries"):
-                expected = load_vectors(root / "full", full, split)
-                actual = load_vectors(root / "resume", resumed, split)
+                actual = evaluate.encode_rows(rows, root / "resume", fixture, device, "document", identity, "nq")
                 self.assertEqual(actual[0], expected[0])
                 np.testing.assert_array_equal(actual[1], expected[1])
                 np.testing.assert_array_equal(actual[2], expected[2])
-            with (root / "resume/corpus.f32").open("r+b") as stream:
-                stream.write(b"bad!")
-            with self.assertRaisesRegex(ValueError, "Invalid packed"):
-                verify_shards(root / "resume", resumed)
+                with self.assertRaisesRegex(ValueError, "Encoding identity changed"):
+                    evaluate.encode_rows(rows, root / "resume", fixture, device, "document", {}, "nq")
+                with (root / "resume/data.f32").open("r+b") as stream:
+                    stream.write(b"bad!")
+                with self.assertRaisesRegex(ValueError, "Invalid packed"):
+                    verify_shards(root / "resume", evaluate.read(root / "resume/progress.json"))
 
 
 class UpstreamScoringTests(unittest.TestCase):
@@ -358,7 +434,7 @@ class ComparisonReplayTests(unittest.TestCase):
 
     def test_saved_rank_block_requires_hash_and_exact_coverage(self):
         from ape_retrieval.benchmarks.ape_reference import saved_rows
-        from ape_retrieval.benchmarks.dense import write_rank_block
+        from ape_retrieval.benchmarks.receipts import write_rank_block
         from ape_retrieval.propsearch import sha256
 
         with tempfile.TemporaryDirectory() as directory:

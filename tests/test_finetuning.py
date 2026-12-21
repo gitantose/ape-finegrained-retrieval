@@ -59,6 +59,47 @@ class FineTuningTests(unittest.TestCase):
                     "query_slot_index": 0, "document_batch_size": 2, "query_batch_size": 2,
                     "seed": 42, "reference_resolved": {"activity_threshold": .6}}
 
+    def test_final_recipe_objectives_and_sequential_weight_handoff(self):
+        from ape_retrieval.training_data.finetuning import RECIPES, recipe_config
+
+        config = Path("configs/ape-finetuning.json")
+        ranking = {"preservation": "preservation", "hinge": "hinge", "listwise": "listwise",
+                   "slot-bce": "slot_bce", "hinge-listwise": "hinge_listwise",
+                   "cls-hinge": "hinge", "cls-plus-hinge": "hinge"}
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            index = {}
+            for parent in ("cls", "hinge"):
+                start = directory / parent
+                start.mkdir()
+                receipt = start / "selection.json"
+                receipt.write_text("{}")
+                (start / "config.json").write_text(parent)
+                (start / "model.safetensors").write_text(parent)
+                digest = hashlib.sha256(parent.encode()).hexdigest()
+                index[parent] = {"recipe": parent, "path": str(directory / f"historical-{parent}"),
+                                 "local_path": str(start), "selection_receipt": str(receipt),
+                                 "model_sha256": digest, "model_config_sha256": digest}
+            with patch("ape_retrieval.checkpoints.selected_checkpoints", return_value=index):
+                for recipe in RECIPES:
+                    with (self.subTest(recipe=recipe),
+                          patch("ape_retrieval.training_data.finetuning.load_ape_weights") as load):
+                        settings, loader = recipe_config(config, recipe)
+                        self.assertEqual(settings.get("slot_comparison", {}).get("arm"), ranking.get(recipe))
+                        self.assertEqual("joint_query_cls_cache" in settings, recipe == "cls-plus-hinge")
+                        if recipe == "hinge-listwise":
+                            self.assertEqual(settings["slot_comparison"]["hinge_weight"], .5)
+                            self.assertEqual(settings["slot_comparison"]["listwise_weight"], .5)
+                        if recipe in ("cls-hinge", "hinge-cls"):
+                            parent = "cls" if recipe == "cls-hinge" else "hinge"
+                            init = settings["student_initialization"]
+                            self.assertEqual(init["model_sha256"], index[parent]["model_sha256"])
+                            loader({"backbone_id": "test/model", "backbone_revision": "revision"}, "cpu")
+                            load.assert_called_once_with(directory / parent,
+                                Path(".cache/huggingface/models--test--model/snapshots/revision"), "cpu")
+                        else:
+                            self.assertIsNone(loader)
+
     def test_exact_frozen_join_eligibility_and_overflow(self):
         with TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -101,6 +142,25 @@ class FineTuningTests(unittest.TestCase):
             write(queries, "queries-train.parquet")
             with self.assertRaisesRegex(ValueError, "Invalid native query join"):
                 read_split(directory, "train", self.tok, self.tok, self.cfg)
+
+    def test_seed_cache_reuses_vectors_and_encodes_only_missing_text(self):
+        from ape_retrieval.training_data.finetuning import teacher_targets
+
+        with TemporaryDirectory() as temporary:
+            source = Path(temporary) / "source.npz"
+            result = source.with_name("result.npz")
+            identity = {"token_limit": 512, "pooling": "cls"}
+            a = np.arange(384, dtype=np.float32)[None, :]
+            b = torch.ones(1, 384)
+            checked_cache(source, identity, ["existing"], lambda _: [a])
+            pins = {str(source): hashlib.sha256(source.read_bytes()).hexdigest()}
+            with patch("ape_retrieval.training_data.finetuning.tokenize", return_value=(None, None)) as tok, \
+                 patch("ape_retrieval.training_data.finetuning.encode_gt_atoms", return_value=b):
+                targets = teacher_targets(result, identity, ["new", "existing"], None, None, 2, "cpu",
+                                          lambda *_: None, lambda **_: None, sources=pins)
+            tok.assert_called_once_with(["new"], None, 512, "cpu")
+            np.testing.assert_array_equal(targets["existing"], a[0])
+            np.testing.assert_array_equal(targets["new"], b.numpy()[0])
 
     def test_cache_identity_exact_text_and_checksum(self):
         with TemporaryDirectory() as tmp:
@@ -268,6 +328,182 @@ class FineTuningTests(unittest.TestCase):
             self.assertEqual(read_query(selected, ids, mask, cfg["query_slot_index"]).shape, (1, 8))
             self.assertTrue(all(torch.equal(tensor, b["student"][key])
                                 for key, tensor in selected.state_dict().items()))
+
+
+
+
+class DevelopmentSlotCapacityTests(unittest.TestCase):
+    def test_activity_ties_and_rematching_preserve_reference_ids(self):
+        from ape_retrieval.training_data.slot_capacity import match_context, slot_sets
+
+        activity = np.array([.8, .7, .7, .6, .5, .5, .4, .3])
+        selected = slot_sets(activity, .6)
+        self.assertEqual(selected, {"natural": [0, 1, 2], "top_five": [0, 1, 2, 3, 4]})
+        identity = np.eye(8)
+        props = (("p1", "first"), ("p2", "second"))
+        natural = match_context(props, identity, identity[[0, 4]], selected["natural"])
+        shared = match_context(props, identity, identity[[0, 4]], selected["top_five"])
+        self.assertEqual(natural["mapping"]["p1"], 0)
+        self.assertEqual(shared["mapping"], {"p1": 0, "p2": 4})
+        self.assertEqual(slot_sets(np.zeros(8), .6)["natural"], [0])
+
+    def test_partial_alternative_member_never_becomes_a_negative(self):
+        from types import SimpleNamespace
+        from ape_retrieval.training_data.slot_capacity import supervision
+
+        props = tuple((f"p{i}", str(i)) for i in range(1, 5))
+        query = SimpleNamespace(alternatives=(("p1",), ("p2", "p3")))
+        match = {"mapping": {"p1": 0, "p2": 1, "p4": 3},
+                 "matches": {"p4": {"mutual_margin": .7}}}
+        scored = supervision(query, props, np.eye(4), match, [0, 1, 3])
+        self.assertTrue(scored["fully_mappable"])
+        self.assertEqual(scored["candidate_flags"], {"p4": []})
+        self.assertTrue(scored["screened_negative_upper_bound"])
+        self.assertFalse(scored["verified_defensible_negative"])
+
+
+class SlotRankingInspectionTests(unittest.TestCase):
+    def test_partial_and_overlapping_alternatives_and_explicit_negative_mask(self):
+        from ape_retrieval.training_data.slot_ranking import supervision_slots
+
+        alternatives = (("p1", "p2"), ("p2", "p3"), ("p4", "missing"))
+        mapping = {"p1": 0, "p2": 1, "p3": 2, "p4": 3, "verified": 4, "uncertain": 5, "unlabelled": 6}
+        positives, protected, negatives = supervision_slots(
+            alternatives, mapping, {"p4", "verified", "uncertain"}, excluded_slots={5})
+        self.assertEqual(positives, [(0, 1), (1, 2)])
+        self.assertEqual(protected, {0, 1, 2, 3})
+        self.assertEqual(negatives, {4})
+        self.assertEqual(supervision_slots(alternatives, mapping, ())[2], set())
+        positives, protected, _ = supervision_slots((("p4", "missing"),), mapping, ())
+        self.assertEqual(positives, [])
+        self.assertEqual(protected, {3})
+
+    def test_proposed_hinge_equation_on_synthetic_scores(self):
+        from ape_retrieval.training_data.slot_ranking import supervision_slots
+
+        # Test-only evaluation of the proposed equation with explicitly reviewed synthetic slots.
+        positives, _, negatives = supervision_slots(
+            (("p1", "p2"), ("p2", "p3")), {"p1": 0, "p2": 1, "p3": 2, "negative": 3}, ("negative",))
+        self.assertEqual(negatives, {3})
+        for weakest, expected in ((.2, .30), (.7, .05)):
+            scores = torch.tensor([.9, weakest, .4, .6], dtype=torch.float64, requires_grad=True)
+            penalties = torch.stack([(.2 + scores[3] - scores[list(alt)]).relu().mean() for alt in positives])
+            loss = penalties.min(dim=0).values
+            self.assertAlmostEqual(loss.item(), expected)
+            loss.backward()
+            self.assertTrue(torch.isfinite(scores.grad).all())
+            self.assertLess(scores.grad[1], 0)
+            self.assertEqual(scores.grad[2], 0)
+
+
+class FourArmTests(unittest.TestCase):
+    def test_schedule_matches_document_arm_and_covers_each_query_once(self):
+        from ape_retrieval.training_data.slot_ranking import comparison_batches
+
+        docs, queries = list(range(9)), list(range(22))
+        settings = {"document_batch_size": 4, "seed": 42}
+        schedule = list(comparison_batches(docs, queries, settings, 0))
+        control = list(comparison_batches(docs, [], settings, 0))
+        self.assertEqual([d for d, _ in schedule], [d for d, _ in control])
+        self.assertEqual(sorted(q for _, chunk in schedule for q in chunk), queries)
+
+    def test_weak_negative_sampling_and_three_gradients(self):
+        from ape_retrieval.training_data.slot_ranking import alternative_loss, weak_masks
+
+        mapping = {"a": 0, "b": 1, "overlap": 2, "partial": 3, "n1": 4, "n2": 5, "n3": 6, "n4": 7}
+        alternatives = (("a", "b"), ("a", "overlap"), ("partial", "missing"))
+        pos, neg = weak_masks(alternatives, mapping, 42, 0, "q", 3)
+        self.assertEqual((pos, neg), weak_masks(alternatives, dict(reversed(list(mapping.items()))), 42, 0, "q", 3))
+        self.assertEqual(pos, [(0, 1), (0, 2)])
+        self.assertEqual(len(set(neg)), 3)
+        self.assertTrue(set(neg) <= {4, 5, 6, 7})
+        settings = {"hinge_margin": .2, "listwise_temperature": .2, "bce_logit_scale": 5.}
+        for arm in ("hinge", "listwise", "slot_bce"):
+            score = torch.tensor([.8, .2, .1, .9, .5, .5, .5, .5], requires_grad=True)
+            loss = alternative_loss(score, pos, neg, arm, settings)
+            improved = score.detach().clone()
+            improved[1] = .7
+            self.assertLess(float(alternative_loss(improved, pos, neg, arm, settings)), float(loss.detach()))
+            loss.backward()
+            self.assertTrue(torch.isfinite(score.grad).all())
+            self.assertEqual(score.grad[2:4].tolist(), [0., 0.])
+            self.assertIsNone(alternative_loss(score, [], neg, arm, settings))
+            self.assertIsNone(alternative_loss(score, pos, [], arm, settings))
+
+    def test_known_answer_loss_reductions(self):
+        from ape_retrieval.training_data.slot_ranking import alternative_loss
+
+        score = torch.tensor([.8, .2, .5], dtype=torch.float64)
+        settings = {"hinge_margin": .2, "listwise_temperature": .2, "bce_logit_scale": 5.}
+        pos, neg = [(0, 1)], [2]
+        self.assertAlmostEqual(alternative_loss(score, pos, neg, "hinge", settings).item(), .25)
+        self.assertAlmostEqual(alternative_loss(score, pos, neg, "listwise", settings).item(),
+                               torch.logaddexp(torch.tensor(0.), torch.tensor(1.5)).item(), places=6)
+        expected = (torch.nn.functional.softplus(-5 * score[:2]).mean()
+                    + torch.nn.functional.softplus(5 * score[2])) / 2
+        self.assertAlmostEqual(alternative_loss(score, pos, neg, "slot_bce", settings).item(), expected.item())
+
+
+    def test_mixture_minimizes_the_combined_penalty(self):
+        from collections import Counter
+
+        from ape_retrieval.training_data.slot_ranking import alternative_loss
+
+        scores = torch.tensor([.15, .95, .25, .25, .5, 1.], dtype=torch.float64, requires_grad=True)
+        settings = {"hinge_margin": .2, "listwise_temperature": .2}
+        positives, negatives = [(0, 1), (2, 3)], [4]
+        hinge, listwise = [
+            torch.stack([alternative_loss(scores, [group], negatives, arm, settings) for group in positives])
+            for arm in ("hinge", "listwise")
+        ]
+        self.assertNotEqual(int(hinge.argmin()), int(listwise.argmin()))
+        terms = Counter()
+        actual = alternative_loss(scores, positives, negatives, "hinge_listwise", settings, components=terms)
+        self.assertAlmostEqual(actual.item(), ((hinge + listwise) / 2).min().item())
+        self.assertGreater(actual.item(), ((hinge.min() + listwise.min()) / 2).item())
+        self.assertAlmostEqual(actual.item(), (terms["hinge"] + terms["listwise"]) / 2)
+        actual.backward()
+        self.assertTrue(bool(scores.grad.isfinite().all()))
+        self.assertGreater(float(scores.grad.abs().sum()), 0)
+        self.assertEqual(float(scores.grad[-1]), 0)
+
+
+    def test_joint_cls_uses_all_scheduled_queries_when_hinge_is_skipped(self):
+        from ape_retrieval.training_data.slot_ranking import ranking_step
+
+        batch = [("a", SimpleNamespace(text="query: A")), ("b", SimpleNamespace(text="query: B"))]
+        targets = {q.text: np.array([0., 1.], dtype=np.float32) for _, q in batch}
+        config = {"query_batch_size": 1, "query_weight": 1.,
+                  "slot_comparison": {"arm": "hinge", "hinge_margin": .2, "ranking_weight": 1.}}
+        initial = torch.tensor([[.2, .5], [.5, .2]])
+
+        def step(joint, masks):
+            vectors = initial.clone().requires_grad_()
+            pieces = [(row, [mask], row) for row, mask in zip(vectors.split(1), masks, strict=True)]
+            losses, probe = {}, {}
+            with patch("ape_retrieval.training_data.slot_ranking.ranking_batch", side_effect=pieces) as forward:
+                rank, counts = ranking_step(SimpleNamespace(slot_queries=vectors), batch, {}, {}, None, config, "cpu", 0,
+                                            cls_targets=targets if joint else None,
+                                            joint_losses=losses if joint else None, probe=probe)
+                self.assertEqual(forward.call_count, 2)
+            return rank, counts, losses, probe, vectors.grad
+
+        masks = [([(0,)], [1]), ([], [])]
+        rank, counts, losses, probe, grads = step(True, masks)
+        old_rank, old_counts, _, _, old_grads = step(False, masks)
+        self.assertAlmostEqual(rank, .25)
+        self.assertEqual(rank, old_rank)
+        self.assertEqual({k: v for k, v in counts.items() if k != "cls_scheduled"}, old_counts)
+        self.assertEqual(counts["cls_scheduled"], 2)
+        self.assertGreater(probe["cls"], 0)
+        self.assertGreater(probe["hinge"], 0)
+        self.assertEqual(old_grads[1].norm().item(), 0)
+        self.assertGreater(grads[1].norm().item(), 0)
+        only_cls = step(True, [([], []), ([(0,)], [])])
+        self.assertIsNone(only_cls[0])
+        self.assertEqual(only_cls[2], losses)
+        self.assertEqual(set(only_cls[3]), {"cls"})
+        torch.testing.assert_close(grads, old_grads + only_cls[4])
 
 
 if __name__ == "__main__":

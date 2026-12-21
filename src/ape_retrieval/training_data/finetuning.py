@@ -27,14 +27,9 @@ from ape.training.loss import APELoss
 from ape.training.teacher import encode_gt_atoms, load_frozen_teacher
 from ape_retrieval.benchmarks.metrics import SUCCESS_KS
 from ape_retrieval.encode import atomic_json
-from ape_retrieval.model import configure_reference, load_model
+from ape_retrieval.model import configure_reference, load_ape_weights, load_model, local_snapshot
 from ape_retrieval.supportqa.diagnostics import assignment, support_metrics
 from ape_retrieval.training_data.finetuning_data import digest, read_development
-
-
-def local_snapshot(model_id, revision):
-    model = "models--" + model_id.replace("/", "--")
-    return Path(".cache/huggingface") / model / "snapshots" / revision
 
 
 def verify_student(reference):
@@ -75,6 +70,18 @@ def tokenize(texts, tokenizer, limit, device):
     return tensors["input_ids"].to(device), tensors["attention_mask"].to(device)
 
 
+def read_teacher_archive(path, identity):
+    with np.load(path, allow_pickle=False) as archive:
+        saved_identity = json.loads(archive["identity"].item())
+        keys, vectors = archive["keys"].tolist(), archive["vectors"]
+        saved_digest = archive["vector_sha256"].item()
+    if (saved_identity != identity or len(keys) != len(set(keys)) or vectors.dtype != np.float32
+            or vectors.shape != (len(keys), 384) or not np.isfinite(vectors).all()
+            or hashlib.sha256(vectors.tobytes()).hexdigest() != saved_digest):
+        raise ValueError(f"Teacher cache identity or payload differs: {path}")
+    return keys, vectors
+
+
 def checked_cache(path, identity, texts, encode, guard=lambda: None, progress=lambda **kw: None):
     """Create or verify an atomic exact-input cache of frozen embeddings."""
     by_key = {target_key(text): text for text in dict.fromkeys(texts)}
@@ -82,14 +89,9 @@ def checked_cache(path, identity, texts, encode, guard=lambda: None, progress=la
         raise ValueError("Teacher cache has no target text")
     progress(force=True, cache=path.stem, cache_processed=0, cache_total=len(by_key), cache_reused=False)
     if path.exists():
-        with np.load(path, allow_pickle=False) as archive:
-            saved_identity = json.loads(archive["identity"].item())
-            keys, vectors = archive["keys"].tolist(), archive["vectors"]
-            saved_digest = archive["vector_sha256"].item()
-        if (saved_identity != identity or keys != list(by_key) or vectors.dtype != np.float32
-                or vectors.shape != (len(keys), 384) or not np.isfinite(vectors).all()
-                or hashlib.sha256(vectors.tobytes()).hexdigest() != saved_digest):
-            raise ValueError(f"Teacher cache identity or payload differs: {path}")
+        keys, vectors = read_teacher_archive(path, identity)
+        if keys != list(by_key):
+            raise ValueError(f"Teacher cache text identity differs: {path}")
         progress(force=True, cache_processed=len(keys), cache_reused=True)
     else:
         keys = list(by_key)
@@ -119,11 +121,30 @@ def checked_cache(path, identity, texts, encode, guard=lambda: None, progress=la
     return by_text
 
 
-def teacher_targets(path, identity, texts, teacher, tokenizer, width, device, guard, progress):
+def teacher_targets(path, identity, texts, teacher, tokenizer, width, device, guard, progress, *, sources=None):
     def generate(missing):
+        reused = {}
+        wanted = {target_key(text) for text in missing}
+        for filename, checksum in (sources or {}).items():
+            source = Path(filename)
+            if digest(source) != checksum:
+                raise ValueError(f"Source teacher cache hash differs: {source}")
+            keys, vectors = read_teacher_archive(source, identity)
+            for key, vector in zip(keys, vectors, strict=True):
+                if key in wanted:
+                    if key in reused and not np.array_equal(reused[key], vector):
+                        raise ValueError(f"Conflicting teacher vectors for shared text: {key}")
+                    reused[key] = vector
+        progress(force=True, reused_targets=len(reused), new_targets=len(wanted) - len(reused))
         for chunk in batches(missing, width):
-            ids, mask = tokenize(chunk, tokenizer, identity["token_limit"], device)
-            yield encode_gt_atoms(teacher, ids, mask, pool_mode=identity["pooling"]).cpu().numpy()
+            keys = [target_key(text) for text in chunk]
+            fresh = [text for key, text in zip(keys, chunk, strict=True) if key not in reused]
+            if fresh:
+                ids, mask = tokenize(fresh, tokenizer, identity["token_limit"], device)
+                encoded = iter(encode_gt_atoms(teacher, ids, mask, pool_mode=identity["pooling"]).cpu().numpy())
+                yield np.stack([reused[key] if key in reused else next(encoded) for key in keys])
+            else:
+                yield np.stack([reused[key] for key in keys])
 
     if not path.exists():
         guard(len(set(texts)) * (384 * 4 + 264) + 2**20)
@@ -135,6 +156,11 @@ def read_query(model, ids, mask, slot):
     if embeddings.ndim != 3 or embeddings.shape[1] != 8 or not 0 <= slot < 8:
         raise ValueError("Fixed query readout requires the full eight-slot decoder")
     return embeddings[:, slot, :]
+
+
+def query_cls_loss(queries, texts, targets):
+    teacher = torch.from_numpy(np.stack([targets[text] for text in texts])).to(queries.device)
+    return (1 - F.cosine_similarity(queries, teacher, dim=-1)).mean()
 
 
 def step_losses(model, document_batch, query_batch, criterion, targets, tokenizer, config, device):
@@ -152,8 +178,7 @@ def step_losses(model, document_batch, query_batch, criterion, targets, tokenize
         texts = [row.text for row in query_batch]
         ids, mask = tokenize(texts, tokenizer, config["ape_token_limit"], device)
         queries = read_query(model, ids, mask, config["query_slot_index"])
-        teacher = torch.from_numpy(np.stack([targets[text] for text in texts])).to(device)
-        query = (1 - F.cosine_similarity(queries, teacher, dim=-1)).mean()
+        query = query_cls_loss(queries, texts, targets)
     return document, query
 
 
@@ -225,7 +250,8 @@ def validate(model, split, cls, mean, tokenizer, config, device, guard, progress
                 if validation_reason(q, split.contexts[q.context_id]) == "eligible"]
     contexts = {q.context_id: row for q, row in eligible}
     mapped = {}
-    progress(validation_stage="contexts", validation_processed=0, validation_total=len(contexts))
+    progress(validation_stage="contexts", validation_processed=0, validation_total=len(contexts),
+             validation_phase_total=len(contexts) + len(eligible), validation_query_offset=len(contexts))
     for chunk in batches(list(contexts), config["document_batch_size"]):
         guard()
         ids, mask = tokenize([contexts[key].text for key in chunk], tokenizer, config["ape_token_limit"], device)
@@ -442,7 +468,8 @@ def load_resume(path, identity, model, optimizer, scheduler, device):
 
 
 def train(config, train_split, val_split, tokenizer, teacher_dir, identities, output, cache_dir,
-          device_name, pilot_steps, *, resume=False, progress=None):
+          device_name, pilot_steps, *, resume=False, progress=None,
+          student_loader=None, expected_initial_validation=None):
     if progress is None:
         output.mkdir(parents=True, exist_ok=resume)
         progress = Progress(output)
@@ -459,13 +486,20 @@ def train(config, train_split, val_split, tokenizer, teacher_dir, identities, ou
         raise ValueError("Resolved configuration differs from the original run")
     if not resume:
         atomic_json(config_path, config)
-    documents, queries = train_split.documents, train_split.native_queries
+    ranking = config.get("slot_comparison")
+    joint_cache = config.get("joint_query_cls_cache")
+    if ranking:
+        from ape_retrieval.training_data.slot_ranking import comparison_batches, ranking_queries, ranking_step
+
+    documents = train_split.documents
+    queries = ranking_queries(train_split, validation_reason) if ranking else train_split.native_queries
     val_examples = [(q, val_split.contexts[q.context_id]) for q in val_split.queries.values()
                     if validation_reason(q, val_split.contexts[q.context_id]) == "eligible"]
     if not documents or not queries or {q.support_class for q, _ in val_examples} != {"single_support", "multi_support"}:
         raise ValueError("Both training branches and both validation support classes require eligible rows")
-    steps_per_epoch = max(math.ceil(len(documents) / config["document_batch_size"]),
-                          math.ceil(len(queries) / config["query_batch_size"]))
+    steps_per_epoch = math.ceil(len(documents) / config["document_batch_size"])
+    if not ranking:
+        steps_per_epoch = max(steps_per_epoch, math.ceil(len(queries) / config["query_batch_size"]))
     if pilot_steps and pilot_steps > steps_per_epoch:
         raise ValueError("The bounded pilot must fit in one epoch")
     maximum = pilot_steps or steps_per_epoch * config["epochs"]
@@ -473,18 +507,32 @@ def train(config, train_split, val_split, tokenizer, teacher_dir, identities, ou
                     epoch=1, epoch_update=0, patience=0)
     val_texts = [text for _, context in val_examples for _, text in context.propositions]
     cls_texts = ([text for row in documents for _, text in row.propositions]
-                 + [q.text for q in queries] + [q.text for q, _ in val_examples] + val_texts)
+                 + ([] if ranking else [q.text for q in queries]) + [q.text for q, _ in val_examples] + val_texts)
+    mean_texts = val_texts
+    if ranking:
+        # Keep identical teacher-cache identities and text order across all four arms.
+        context_ids = dict.fromkeys(q.context_id for _, q in queries)
+        mean_texts = val_texts + [text for key in context_ids for _, text in train_split.contexts[key].propositions]
     setup = time.perf_counter()
     teacher, _ = load_frozen_teacher(str(teacher_dir), device)
+    seed_sources = config.get("teacher_seed_sources")
     cls = teacher_targets(cache_dir / "cls.npz", identities["cls"], cls_texts, teacher, tokenizer,
-                          config["teacher_batch_size"], device, guard, progress.validation)
-    mean = teacher_targets(cache_dir / "mean.npz", identities["mean"], val_texts, teacher, tokenizer,
-                           config["teacher_batch_size"], device, guard, progress.validation)
+                          config["teacher_batch_size"], device, guard, progress.validation,
+                          **({"sources": seed_sources["cls"]} if seed_sources else {}))
+    mean = teacher_targets(cache_dir / "mean.npz", identities["mean"], mean_texts, teacher, tokenizer,
+                           config["teacher_batch_size"], device, guard, progress.validation,
+                           **({"sources": seed_sources["mean"]} if seed_sources else {}))
+    if joint_cache:
+        missing = [text for text in dict.fromkeys(q.text for _, q in queries) if text not in cls]
+        if missing:
+            cls.update(teacher_targets(Path(joint_cache), identities["cls"], missing, teacher, tokenizer,
+                                       config["teacher_batch_size"], device, guard, progress.validation))
+        progress.update(cls_additional_unique_targets=len(missing))
     del teacher
     if device.type == "cuda":
         torch.cuda.empty_cache()
     progress.update(phase="loading_student")
-    model = load_model(reference, device)
+    model = (student_loader or load_model)(reference, device)
     model.unfreeze_backbone()
     if model.config.num_slots != config["context_slots"]:
         raise ValueError("Unexpected student architecture")
@@ -496,6 +544,8 @@ def train(config, train_split, val_split, tokenizer, teacher_dir, identities, ou
     identity = {"configuration": digest(config_path), "caches": {
         name: digest(cache_dir / f"{name}.npz") for name in identities
         if not pilot_steps or (cache_dir / f"{name}.npz").exists()}}
+    if joint_cache and Path(joint_cache).exists():
+        identity["additional_query_cls_cache"] = digest(Path(joint_cache))
     state = {"epoch": 0, "offset": 0, "steps": 0, "patience": 0, "best": None, "epochs": [],
              "best_checkpoint": None, "pretrained_development": None, "loss_sums": {}, "loss_counts": {}}
     if resume and checkpoint.exists():
@@ -516,38 +566,67 @@ def train(config, train_split, val_split, tokenizer, teacher_dir, identities, ou
     def report_state(**values):
         progress.update(epoch=min(state["epoch"] + 1, config["epochs"]), epoch_update=state["offset"],
                         steps=state["steps"], patience=state["patience"], best_score=state["best"],
-                        checkpoint_path=state["best_checkpoint"], epochs=state["epochs"], **values)
+                        checkpoint_path=state["best_checkpoint"], epochs=state["epochs"],
+                        **({"ranking_attrition": state.get("ranking_attrition", {})} if ranking else {}), **values)
 
     report_state(force=True, setup_seconds=time.perf_counter() - setup, resume_step=state["steps"])
     try:
         if state["pretrained_development"] is None:
-            progress.update(phase="pretrained_validation")
+            phase = "initial_validation" if expected_initial_validation is not None else "pretrained_validation"
+            progress.update(phase=phase)
             state["pretrained_development"] = validate(model, val_split, cls, mean, tokenizer, config,
                                                        device, guard, progress.validation)
+            if expected_initial_validation is not None:
+                # Match the saved JSON representation, including string keys for active-slot counts.
+                measured = json.loads(json.dumps(state["pretrained_development"]))
+                atomic_json(output / "initial-validation.json", measured)
+                if measured != expected_initial_validation:
+                    differing = [name for name, row in measured["groups"].items()
+                                 if expected_initial_validation["groups"].get(name) != row]
+                    raise ValueError(f"Initial development parity failed: {measured['primary']} "
+                                     f"vs {expected_initial_validation['primary']}; differing groups: {differing}")
             commit()
+        elif expected_initial_validation is not None:
+            if json.loads(json.dumps(state["pretrained_development"])) != expected_initial_validation:
+                raise ValueError("Saved starting validation differs from the reference checkpoint")
         report_state(pretrained_development=state["pretrained_development"],
                      pretrained_score=state["pretrained_development"]["primary"],
-                     latest_development_score=state["epochs"][-1]["validation"]["primary"] if state["epochs"] else None)
+                     latest_development_score=state["epochs"][-1]["validation"]["primary"] if state["epochs"]
+                     else state["pretrained_development"]["primary"] if expected_initial_validation is not None else None)
         run_steps, run_time = 0, 0.0
         while state["epoch"] < config["epochs"] and state["patience"] < config["patience"]:
             model.train()
             report_state(phase="training")
             losses = {}
+            schedule = comparison_batches if ranking else epoch_batches
             for offset, (doc_batch, query_batch) in enumerate(
-                    epoch_batches(documents, queries, config, state["epoch"]), 1):
+                    schedule(documents, queries, config, state["epoch"]), 1):
                 if offset <= state["offset"]:
                     continue
                 progress.check_stop()
                 started = time.perf_counter()
                 optimizer.zero_grad(set_to_none=True)
-                document, query = step_losses(model, doc_batch, query_batch, criterion, cls, tokenizer, config, device)
+                document, query = step_losses(model, doc_batch, [] if ranking else query_batch,
+                                              criterion, cls, tokenizer, config, device)
                 terms = [term * config[f"{name}_weight"] for name, term in (("document", document), ("query", query))
                          if term is not None]
                 loss = sum(terms)
                 if not bool(torch.isfinite(loss)):
                     raise RuntimeError("Nonfinite fine-tuning loss")
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), config["gradient_clip"], error_if_nonfinite=True)
+                ranking_value = None
+                joint_losses = {} if joint_cache else None
+                probe = {} if joint_cache and pilot_steps else None
+                if ranking and ranking["arm"] != "preservation":
+                    ranking_value, attrition = ranking_step(model, query_batch, train_split.contexts, mean,
+                                                           tokenizer, config, device, state["epoch"],
+                                                           cls_targets=cls if joint_cache else None,
+                                                           joint_losses=joint_losses, probe=probe)
+                    counts = state.setdefault("ranking_attrition", {})
+                    for key, value in attrition.items():
+                        counts[key] = counts.get(key, 0) + value
+                gradient_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), config["gradient_clip"],
+                                                               error_if_nonfinite=True)
                 optimizer.step()
                 scheduler.step()
                 if device.type == "cuda":
@@ -556,6 +635,10 @@ def train(config, train_split, val_split, tokenizer, teacher_dir, identities, ou
                 state["offset"], state["steps"] = offset, state["steps"] + 1
                 losses = {name: term.detach().item() for name, term in (("document", document), ("query", query))
                           if term is not None}
+                if ranking_value is not None:
+                    losses["ranking"] = ranking_value
+                if joint_losses is not None:
+                    losses.update(joint_losses)
                 for name, value in losses.items():
                     state["loss_sums"][name] = state["loss_sums"].get(name, 0.0) + value
                     state["loss_counts"][name] = state["loss_counts"].get(name, 0) + 1
@@ -564,6 +647,8 @@ def train(config, train_split, val_split, tokenizer, teacher_dir, identities, ou
                 if state["steps"] in (1, 4) or state["steps"] % 250 == 0:
                     commit()
                 report_state(force=state["steps"] <= 5, recent_losses=losses,
+                             **({"preclip_gradient_norm": gradient_norm.item()} if pilot_steps else {}),
+                             **({"query_branch_probe": probe} if probe is not None else {}),
                              last_document_loss=losses.get("document", progress.data.get("last_document_loss")),
                              last_query_loss=losses.get("query", progress.data.get("last_query_loss")),
                              updates_per_second=round(run_steps / run_time, 3),
@@ -582,6 +667,8 @@ def train(config, train_split, val_split, tokenizer, teacher_dir, identities, ou
                                     "validation_seconds": time.perf_counter() - started,
                                     "mean_losses": {name: total / state["loss_counts"][name]
                                                     for name, total in state["loss_sums"].items()}, **progress.memory()})
+            if expected_initial_validation is not None or joint_cache:
+                state["epochs"][-1]["cumulative_ranking_attrition"] = dict(state.get("ranking_attrition", {}))
             previous = state["best_checkpoint"]
             if state["best"] is None or value > state["best"]:
                 selected = output / f"best-epoch-{state['epoch'] + 1:02d}"
@@ -648,10 +735,68 @@ def terminal_status(status):
     return "\n".join(lines)
 
 
+RECIPES = ("cls", "preservation", "hinge", "listwise", "slot-bce", "hinge-listwise",
+           "cls-hinge", "cls-plus-hinge", "hinge-cls")
+INITIALIZATIONS = {"cls-hinge": "cls", "hinge-cls": "hinge"}
+
+
+def recipe_config(config_path, recipe, output=None, initialization=None):
+    """Use one optimizer and training loop for all final recipes."""
+    from ape_retrieval.benchmarks.ape_reference import require
+    from ape_retrieval.checkpoints import checkpoint_identity, selected_checkpoints
+    from ape_retrieval.training_data.selection import SETTINGS, selected_arm
+
+    config = resolved_config(config_path)
+    loader = None
+    if recipe is None:
+        return config, loader
+    config["final_recipe"] = recipe
+    if recipe not in ("cls", "hinge-cls"):
+        settings = json.loads(SETTINGS.read_text())
+        arm = "hinge" if recipe in ("cls-hinge", "cls-plus-hinge") else recipe.replace("-", "_")
+        if arm == "hinge_listwise":
+            settings = {key: settings[key] for key in ("negative_limit", "hinge_margin", "listwise_temperature", "ranking_weight")}
+            settings.update(hinge_weight=.5, listwise_weight=.5)
+        config["slot_comparison"] = {**settings, "arm": arm}
+    if recipe == "cls-plus-hinge":
+        config["joint_query_cls_cache"] = str((output or Path("OUTPUT")) / "query-cls.npz")
+    if recipe in INITIALIZATIONS:
+        parent = INITIALIZATIONS[recipe]
+        if initialization is None:
+            entry = next(row for row in selected_checkpoints().values() if row["recipe"] == parent)
+            start, weight = Path(entry["local_path"]), entry["model_sha256"]
+            receipt = Path(entry["selection_receipt"])
+            checkpoint = checkpoint_identity(start, weight)
+            require(checkpoint["model_config_sha256"] == entry["model_config_sha256"],
+                    f"Frozen initialization config differs: {start}")
+        else:
+            start = initialization.resolve()
+            receipt = start.parent / "selection.json"
+            require(receipt.is_file()
+                    and json.loads((start.parent / "configuration.json").read_text())["final_recipe"] == parent,
+                    f"Initialization must be selected by a completed {parent} run")
+            selection = selected_arm(start.parent)
+            require(Path(selection["checkpoint"]).resolve() == start, "Initialization is not the selected checkpoint")
+            weight = selection["sha256"]
+            checkpoint = checkpoint_identity(start, weight)
+        config["student_initialization"] = {"path": str(start), **checkpoint,
+                                             "selection_sha256": digest(receipt), "recipe": parent}
+
+        def loader(reference, device):
+            require(checkpoint_identity(start, weight) == checkpoint, "Initial checkpoint identity changed")
+            backbone = local_snapshot(reference["backbone_id"], reference["backbone_revision"])
+            return load_ape_weights(start, backbone, device).requires_grad_(False)
+    elif initialization is not None:
+        raise ValueError("An explicit initialization is only supported for the sequential recipes")
+    return config, loader
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("inspect", "run", "resume", "status", "stop"))
     parser.add_argument("--config", type=Path, default=Path("configs/ape-finetuning.json"))
+    parser.add_argument("--recipe", choices=RECIPES)
+    parser.add_argument("--initialize", type=Path, help="Selected output of a freshly trained parent recipe")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--cache-directory", type=Path)
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
@@ -687,7 +832,9 @@ def main():
         return
     if args.pilot_steps is not None and (args.command != "run" or args.pilot_steps < 1):
         parser.error("--pilot-steps requires run and a positive step count")
-    config = resolved_config(args.config)
+    if args.initialize is not None and args.recipe not in INITIALIZATIONS:
+        parser.error("--initialize requires a sequential recipe")
+    config, loader = recipe_config(args.config, args.recipe, output, args.initialize)
     if args.command == "inspect":
         train_split, val_split, _, _, identities = read_inputs(config)
         validation = Counter(validation_reason(q, val_split.contexts[q.context_id])
@@ -732,7 +879,11 @@ def main():
                 inputs = read_inputs(config)
                 progress.check_stop()
                 train(config, *inputs, output, cache_dir, args.device, args.pilot_steps,
-                      resume=continue_state, progress=progress)
+                      resume=continue_state, progress=progress, student_loader=loader)
+                if args.recipe and progress.data["state"] == "complete":
+                    from ape_retrieval.training_data.selection import selected_arm
+
+                    selected_arm(output)
             except StopRequested as error:
                 progress.update(force=True, state="stopped", phase="stopped", error=str(error))
             except BaseException as error:

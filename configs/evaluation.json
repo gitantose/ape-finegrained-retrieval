@@ -1,0 +1,36 @@
+{
+  "supportqa": {
+    "scoring_projection_sha256": "57c4dfbd1310468d381ffcb97a3e25c065e5b7a48de611074d82b4f0b9156c09",
+    "luna_sha256": "0d5903b42bdab81ca56c653469a3cac2f0aca174e967c1eeab84a2e5eab55b42",
+    "primary_ids_sha256": "fe8b1716b0dc8245b273e81548cf0e64a8e8dc59f08a23fc969a1db65681b663",
+    "high_ids_sha256": "e8606cee5bdb7e9ca921671710ac7db870cdb9022cf21c0cef63ee9a80908990",
+    "teacher_token_limit": 128
+  },
+  "native": {
+    "nq": {
+      "historical_manifest": "1cc70f3946668c2a4e8466fadf46ed24894c0a9f19726ca2e901726127833ea4",
+      "files": {
+        "origins.jsonl": "57df0c9bf6aebb2d5b4368ac1c030c8a866a51204d15d002b5bdbb6e20386cd8",
+        "queries.jsonl": "08ae8a440440f5e17786063efb874e3e4cf37d0412657bf3ba3a80364d4305fa",
+        "corpus.jsonl": "64e0459b6b139b10277eb4db206dff49fe462388ee57dcf8f38ca68d4bbd715e"
+      }
+    },
+    "squad": {
+      "historical_manifest": "18bf60132beafbb5645a10d91ddb833d7745962fc071dbaf1126fa65667a194e",
+      "files": {
+        "origins.jsonl": "454d8d6702a4295410a6f912944b59122edcac2d7a4601ad0368f22b48c58347",
+        "queries.jsonl": "7c80c8ff7bd5f11814c61c9ced33abf34085f6bfa2b0ae8ac035198b3cf66582",
+        "corpus.jsonl": "f717df00bf2395ea021dee16c67f5131f9206e4d8ee28ade9ecde3a7fda24746"
+      }
+    },
+    "propsearch": {
+      "historical_manifest": "e597ea290707054ff8dfaa56d287a6c27b946e31479231ff9c6824808e3e209c",
+      "files": {
+        "origins.jsonl": "d739881e609983ee19e3c55d98171d3e10cd86c36a4272b98283e620484de41e",
+        "queries.jsonl": "ebcef35589775a5ee601bc6306200d8b2ec3f963b46ad9569b675b33307f60d6",
+        "corpus.jsonl": "740c3eca3ab527e992efabcaf854baa891accebd0faedd61807642e7365cb84e"
+      }
+    }
+  },
+  "external_reference_sha256": "099891b14ee5b4a0bbc5f3873078c7c2830aa040df88bd86e984684eb399a3c9"
+}

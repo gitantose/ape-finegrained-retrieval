@@ -15,11 +15,12 @@
       "selection.json": "84628ba18a1423a3b1596cdb8c274974193996c99f8a23dcbf3f2353b5396917",
       "annotations.jsonl": "089e0916fc982871dba29bdaa46fa117a621ce3f03a0d3d9cf2f251e5a74d076"
     },
-    "decomposition_inventory_sha256": "afad6fbe706fb1ac8f4b0d79b62606200e1243b8dcf89cf4172dbb924ac7b639"
+    "decomposition_inventory_sha256": "afad6fbe706fb1ac8f4b0d79b62606200e1243b8dcf89cf4172dbb924ac7b639",
+    "listed_hub_revision": "b6a8b4b24272bec67c4cfc993440704dd98afdaa"
   },
   "training_release": {
     "local_name": "supportqa-training-v1",
-    "hub_id": null,
-    "revision": null
+    "hub_id": "antoserra/supportqa-training-v1",
+    "revision": "3b6f0f09b236b1b87e826b149951ff2021fa1431"
   }
 }

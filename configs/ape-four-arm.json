@@ -1,0 +1,10 @@
+{
+  "base_config": "configs/ape-finetuning.json",
+  "arms": ["preservation", "hinge", "listwise", "slot_bce"],
+  "negative_limit": 3,
+  "hinge_margin": 0.20,
+  "listwise_temperature": 0.20,
+  "bce_logit_scale": 5.0,
+  "ranking_weight": 1.0,
+  "preflight_updates": 4
+}

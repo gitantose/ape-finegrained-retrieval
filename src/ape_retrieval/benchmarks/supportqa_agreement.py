@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 
-from ape_retrieval.supportqa.supportqa_annotations import unique_object
+from ape_retrieval.supportqa.annotations import unique_object
 from ape_retrieval.benchmarks.ape_reference import reference_path, saved_rows, read, require
 from ape_retrieval.benchmarks.metrics import SUCCESS_KS
 from ape_retrieval.propsearch import sha256
@@ -47,7 +47,7 @@ def agreement(sol_answerable, luna_answerable, sol, luna):
     return "no_shared_proposition"
 
 
-def analyze():
+def replay():
     sol_manifest = read(ANNOTATION / "sol-6.2/manifest.json")
     luna_manifest = read(ANNOTATION / "luna-6/manifest.json")
     sol_path = DATA / "annotations.jsonl"
@@ -130,12 +130,14 @@ def analyze():
               "groups": {name: {"query_ids": qids, "queries": len(qids), "configurations": {}}
                          for name, qids in sorted(groups.items())}}
     maps = {}
+    rank_rows = {}
     for arm, source in baseline["configuration"].items():
         path = target / arm / "ranks"
         require(source["rank_source"] == str(path), f"Unexpected SupportQA rank directory: {arm}")
         model = arm.split("/")[0]
         observed_slots = {}
         rows = saved_rows(path)
+        rank_rows[arm] = rows
         require([r["query_id"] for r in rows] == eligible, f"Saved rank query order differs: {arm}")
         scores = {}
         for r in rows:
@@ -166,4 +168,8 @@ def analyze():
                 "success_hits": {str(k): int(math.fsum(row[f"all_required_Success@{k}"] for row in values)) for k in SUCCESS_KS}}
     require(set(baseline["configuration"]) == {"pretrained/native", "pretrained/fixed", "finetuned/native", "finetuned/fixed"},
             "Missing saved configurations")
-    return output
+    return output, sol, decompositions, rank_rows
+
+
+def analyze():
+    return replay()[0]

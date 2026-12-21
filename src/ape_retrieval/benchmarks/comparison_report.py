@@ -225,53 +225,6 @@ def silver_rows(inputs):
                                predictions, cases, "silver-common-four")
 
 
-def human_rows(inputs):
-    path = historical_metric(ROOT / "SupportQA/annotation/human/final-audit/audit.json")
-    audit = read(path)
-    hash_input(path, inputs)
-    hash_input(path.with_name("new-predictions.json"), inputs, audit["new_predictions_sha256"])
-    newly_saved = read(path.with_name("new-predictions.json"))["predictions"]
-    cohort = audit["cohort"]
-    qids = cohort["matched"]
-    require(len(qids) == len(set(qids)) == len(cohort["supported"]) == 57
-            and set(qids) == audit["queries"].keys() and len(cohort["confirmed"]) == 70,
-            "Human matched cohort changed")
-    confirmed_sources = Counter(q.split(":", 1)[0] for q in cohort["confirmed"])
-    require(Counter(audit["queries"][q]["source"] for q in qids) == audit["source_counts"],
-            "Human matched source counts changed")
-    for model in MODELS:
-        groups = defaultdict(list)
-        baseline = {row["query_id"]: row for row in json_lines(ROOT / "SupportQA/models" / MODELS[model] / f"{model}-predictions.jsonl.gz")
-                    if row["query_id"] in qids}
-        for qid in qids:
-            query = audit["queries"][qid]
-            row = query["models"][model]
-            saved = newly_saved[qid][model] if qid in newly_saved else baseline[qid]
-            require(row["ranked_ids"] == saved["ranked_ids"], f"Human prediction order: {model}/{qid}")
-            sets = query["support_alternatives"]
-            positions = {p: i for i, p in enumerate(row["ranked_ids"], 1)}
-            if model == "ape":
-                mapping = {pair["reference_id"]: pair["slot_id"] for pair in query["ape_assignment"]["pairs"]}
-                positions = {p: positions[s] for p, s in mapping.items()}
-            ranks = [[positions.get(p) for p in group] for group in sets]
-            require(ranks == [a["ranks"] for a in row["alternatives"]], f"Human support ranks: {model}/{qid}")
-            metrics = rank_metrics(ranks, support=True)
-            summarize([metrics], row["metrics"])
-            label = "single_support" if min(map(len, sets)) == 1 else "multi_support"
-            for group in ("combined", query["source"], f"combined/{label}", f"{query['source']}/{label}"):
-                groups[group].append(metrics)
-        for group, rows in groups.items():
-            previous = audit["aggregate"][model] if group == "combined" else None
-            result = summarize(rows, previous["mean_review_metrics"] if previous else None)
-            if previous:
-                require(all(result["success_hits"][str(k)] == previous["complete_by_cutoff"][str(k)] for k in (1, 5)),
-                        f"Human success counts changed: {model}")
-            total = (len(rows) if "/" in group else len(cohort["confirmed"]) if group == "combined"
-                     else confirmed_sources[group])
-            yield dict(benchmark="SupportQA", cohort="human-matched", group=group,
-                       model=MODELS[model], scoring="complete-set", queries=total, **result)
-
-
 def markdown_table(headers, rows):
     return ["| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |",
             *["| " + " | ".join(str(value) for value in row) + " |" for row in rows], ""]
@@ -287,7 +240,7 @@ def baseline_csv(rows):
     return output.getvalue()
 
 
-def score_table(rows, metrics, *, split_label=None, exact_highlights=False, support_counts=False, highlight=True):
+def score_table(rows, metrics, *, split_label=None, support_counts=False, highlight=True):
     categories = not support_counts and any("category" in row for row in rows)
     best = {}
     for row in rows:
@@ -309,7 +262,7 @@ def score_table(rows, metrics, *, split_label=None, exact_highlights=False, supp
             value = row["metrics"].get(metric)
             if value is None:
                 values.append("—")
-            elif highlight and math.isclose(value, scores[metric], rel_tol=0.0, abs_tol=0.0 if exact_highlights else 1e-14):
+            elif highlight and math.isclose(value, scores[metric], rel_tol=0.0, abs_tol=1e-14):
                 values.append(f"**{value:.4f}**")
             else:
                 values.append(f"{value:.4f}")
@@ -530,9 +483,6 @@ def interface_reports(rows, inputs):
                 overview.extend([f"#### {title}", ""])
                 references = [r for r in rows if r["cohort"] == "silver-common-four" and r["group"] == group]
                 overview.extend(score_table(references, METRICS, support_counts=True, highlight=False))
-            overview.extend(["### Historical human labels", ""])
-            human = [r for r in rows if r["cohort"] == "human-matched" and r["group"] == "combined"]
-            overview.extend(score_table(human, METRICS, support_counts=True, exact_highlights=True))
         else:
             overview.extend(["Historical APE uses the original unprefixed multi-slot query protocol and its "
                              "recorded encoding batches. Other baselines retain their historical protocols.", ""])
@@ -595,16 +545,10 @@ def interface_reports(rows, inputs):
 
 
 PAGES = ("report.md", "summary.md")
-AUDIT_SECTION = "\n### Historical human labels\n"
 LINK = re.compile(r"\[[^\]\n]+\]\(([^)\n]+)\)")
 
 
-def public_page(name, content):
-    if name == "report.md":
-        content, marker, removed = content.partition(AUDIT_SECTION)
-        if not marker or re.search(r"^#{1,3} ", removed, re.MULTILINE):
-            raise ValueError("Expected the local-only section to be the final report section")
-
+def public_page(content):
     def rewrite(match):
         target = match[1]
         if target in PAGES:
@@ -628,14 +572,27 @@ def public_page(name, content):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify", action="store_true", help="Compare existing reports without writing")
+    parser.add_argument("--historical-cls", action="store_true", help="Replay only the original CLS comparison artifacts")
+    parser.add_argument("--fresh-suite", type=Path, help="Replay newly generated arms from this suite")
+    parser.add_argument("--external-baselines", type=Path, help="Frozen compatible external aggregates for a fresh suite")
     args = parser.parse_args()
+    if args.fresh_suite:
+        from ape_retrieval.benchmarks.fresh_report import generate
+
+        require(not args.historical_cls, "Choose fresh or historical replay")
+        generate(args.fresh_suite, args.fresh_suite / "comparison", args.verify, args.external_baselines)
+        return
+    require(args.external_baselines is None, "--external-baselines requires --fresh-suite")
+    if not args.historical_cls:
+        from ape_retrieval.benchmarks.final_report import generate
+
+        generate(args.verify)
+        return
     verify_reference()
     inputs = {}
-    rows = [*document_rows(inputs), *silver_rows(inputs), *human_rows(inputs)]
+    rows = [*document_rows(inputs), *silver_rows(inputs)]
     outputs = interface_reports(rows, inputs)
     outputs[COMPARISON / "metrics.csv"] = baseline_csv(rows)
-    for name in PAGES:
-        outputs[Path("docs/results") / name] = public_page(name, outputs[COMPARISON / name])
     for path, content in outputs.items():
         data = content.encode()
         if path.is_file() and path.read_bytes() == data:

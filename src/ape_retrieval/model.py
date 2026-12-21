@@ -9,6 +9,11 @@ from ape import APE, APEConfig
 from huggingface_hub import snapshot_download
 
 
+def local_snapshot(model_id, revision):
+    model = "models--" + model_id.replace("/", "--")
+    return Path(".cache/huggingface") / model / "snapshots" / revision
+
+
 def configure_reference(config: dict, device: str) -> torch.device:
     if config["dtype"] != "float32" or config["tf32"] is not False:
         raise ValueError("The reference requires FP32 with TF32 disabled")
@@ -48,9 +53,13 @@ def load_model(config: dict, device: torch.device, download: bool = False) -> AP
                         "special_tokens_map.json", "vocab.txt", "README.md"],
         cache_dir=cache_dir, local_files_only=not download,
     )
-    architecture = json.loads((model_path / "config.json").read_text())
-    architecture["encoder_name"] = str(Path(backbone_path).resolve())
+    return load_ape_weights(model_path, Path(backbone_path), device)
+
+
+def load_ape_weights(weights: Path, backbone: Path, device: torch.device) -> APE:
+    architecture = json.loads((weights / "config.json").read_text())
+    architecture["encoder_name"] = str(backbone.resolve())
     model = APE.from_pretrained(
-        str(model_path), config=APEConfig(**architecture), local_files_only=True, strict=True,
+        str(weights), config=APEConfig(**architecture), local_files_only=True, strict=True,
     )
     return model.to(device=device, dtype=torch.float32).eval()

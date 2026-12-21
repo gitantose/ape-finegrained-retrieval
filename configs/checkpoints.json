@@ -1,0 +1,82 @@
+{
+  "hinge": {
+    "path": "runs/fine-tuning/slot-ranking-four-arm-v1/hinge/best-epoch-04",
+    "model_sha256": "e502006ced4775c0295607b3022bd4cbd2e8305df868e0a156fb5ab3dfc33ea2",
+    "model_config_sha256": "cc60571d27ed48227856485f0e31ebe1cb0af64bba6bd80945c17e5895602ccd",
+    "selection_sha256": "7f370fcfb2e0fd6353acd76902b8fcafdd5a3c270cf2a655ced2d208b198566f",
+    "recipe": "hinge",
+    "local_path": "models/ape-finetuned/hinge",
+    "selection_receipt": "runs/fine-tuning/hinge/selection.json"
+  },
+  "listwise": {
+    "path": "runs/fine-tuning/slot-ranking-four-arm-v1/listwise/best-epoch-04",
+    "model_sha256": "9499c79b3db3abc14c69d5aa12a9a3a0895a3df8845fb3cdfd3c06f018bbf794",
+    "model_config_sha256": "cc60571d27ed48227856485f0e31ebe1cb0af64bba6bd80945c17e5895602ccd",
+    "selection_sha256": "e14a3dda4e28d9bb5b8e924e55945abe5ff64982802307e42c98a678bcb3f50e",
+    "recipe": "listwise",
+    "local_path": "models/ape-finetuned/listwise",
+    "selection_receipt": "runs/fine-tuning/listwise/selection.json"
+  },
+  "preservation": {
+    "path": "runs/fine-tuning/slot-ranking-four-arm-v1/preservation/best-epoch-04",
+    "model_sha256": "476b2ecddd17877b7b8aa2b59c6de418c12c428013945d914d47bef0af6798a7",
+    "model_config_sha256": "cc60571d27ed48227856485f0e31ebe1cb0af64bba6bd80945c17e5895602ccd",
+    "selection_sha256": "ae602baac78e430e48a9f2851f6cdd2470eba935c7f6a1ed2f821048e36343ab",
+    "recipe": "preservation",
+    "local_path": "models/ape-finetuned/preservation",
+    "selection_receipt": "runs/fine-tuning/preservation/selection.json"
+  },
+  "finetuned": {
+    "path": "models/ape-finetuned/epoch-04",
+    "model_sha256": "efbef0dc67de0dc544213ace56d851836cd9470c319bb7358b5d0dab43ac7a0e",
+    "model_config_sha256": "cc60571d27ed48227856485f0e31ebe1cb0af64bba6bd80945c17e5895602ccd",
+    "recipe": "cls",
+    "local_path": "models/ape-finetuned/cls",
+    "selection_receipt": "models/ape-finetuned/cls/reference-manifest.json"
+  },
+  "sequential": {
+    "path": "runs/fine-tuning/slot-ranking-cls-hinge-v1/best-epoch-05",
+    "model_sha256": "1b1e231471f62e32cc40eb23fc0259b364ddfb8a84b5ad44c2db1eb64ecd3dd6",
+    "model_config_sha256": "cc60571d27ed48227856485f0e31ebe1cb0af64bba6bd80945c17e5895602ccd",
+    "selection_sha256": "db5002cc744b3d021c1f55e6da2c41dc713337c52cc2faa51757692a7a419a61",
+    "recipe": "cls-hinge",
+    "local_path": "models/ape-finetuned/cls-hinge",
+    "selection_receipt": "runs/fine-tuning/cls-hinge/selection.json"
+  },
+  "joint": {
+    "path": "runs/fine-tuning/slot-ranking-joint-cls-hinge-v1/best-epoch-05",
+    "model_sha256": "beea88d16f42936a98fe193c7ae772b22d3e5a447f4e436644fb176759a0673d",
+    "model_config_sha256": "cc60571d27ed48227856485f0e31ebe1cb0af64bba6bd80945c17e5895602ccd",
+    "selection_sha256": "750c0cfa86374bdaa0fccaa989b088b4d036a1369f0815766a66a1f0fe064fd1",
+    "recipe": "cls-plus-hinge",
+    "local_path": "models/ape-finetuned/cls-plus-hinge",
+    "selection_receipt": "runs/fine-tuning/cls-plus-hinge/selection.json"
+  },
+  "reverse": {
+    "path": "runs/fine-tuning/slot-ranking-hinge-cls-v1/best-epoch-01",
+    "model_sha256": "61865a89fb596b403d059783bccb1b781e374c83c924696e6acaeabd9ecfb88f",
+    "model_config_sha256": "cc60571d27ed48227856485f0e31ebe1cb0af64bba6bd80945c17e5895602ccd",
+    "selection_sha256": "addcf3cae13205737ec9dc13b7be24f40c4ca01faac93cf596682726c3bf7cf2",
+    "recipe": "hinge-cls",
+    "local_path": "models/ape-finetuned/hinge-cls",
+    "selection_receipt": "runs/fine-tuning/hinge-cls/selection.json"
+  },
+  "hinge_listwise": {
+    "path": "runs/fine-tuning/slot-ranking-hinge-listwise-v1/best-epoch-04",
+    "model_sha256": "3e6db1d7b7972935a53c485100d6b79d96e42db409628119dd0961103555daf2",
+    "model_config_sha256": "cc60571d27ed48227856485f0e31ebe1cb0af64bba6bd80945c17e5895602ccd",
+    "selection_sha256": "f5c37bed3ac4a736af418b39aa9c69a284c84e87ddcf830b685b74af5f651d49",
+    "recipe": "hinge-listwise",
+    "local_path": "models/ape-finetuned/hinge-listwise",
+    "selection_receipt": "runs/fine-tuning/hinge-listwise/selection.json"
+  },
+  "slot_bce": {
+    "path": "runs/fine-tuning/slot-ranking-four-arm-v1/slot_bce/best-epoch-04",
+    "model_sha256": "e6add0e302a8b9b2131a6943f4436fc77f18248ee001b3efbdc7d715ce32c5e9",
+    "model_config_sha256": "cc60571d27ed48227856485f0e31ebe1cb0af64bba6bd80945c17e5895602ccd",
+    "selection_sha256": "d1cd728473c42c155369b2e2433be50a6e13e2785daab32a70db43248bf11fec",
+    "recipe": "slot-bce",
+    "local_path": "models/ape-finetuned/slot-bce",
+    "selection_receipt": "runs/fine-tuning/slot-bce/selection.json"
+  }
+}

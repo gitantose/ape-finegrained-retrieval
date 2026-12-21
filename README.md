@@ -6,14 +6,14 @@ This study compares [Atomic Proposition Embeddings (APE)](https://github.com/Sap
 before and after fine-tuning, with the query format and readout held fixed
 within each checkpoint comparison.
 
-## Four configurations
+## Ten checkpoints, two query interfaces
 
-| Checkpoint | Query interface |
-| --- | --- |
-| [Pretrained APE](https://huggingface.co/sapienzanlp/ape-bge-small/tree/e6dc09deb8c9e18323f17bbfd35b9025d89d8044) | Native multi-slot |
-| Pretrained APE | Prefixed fixed-slot |
-| Fine-tuned APE, development-selected epoch 4 | Native multi-slot |
-| Fine-tuned APE, development-selected epoch 4 | Prefixed fixed-slot |
+Compare original pretrained APE, document Preservation, CLS distillation,
+Hinge, Listwise, CLS → Hinge, Hinge → CLS, joint CLS + Hinge,
+Hinge + Listwise, and SlotBCE. Each checkpoint is evaluated under both
+query interfaces. The adapted checkpoints were selected on grouped
+development validation. The Hinge + Listwise and SlotBCE held-out
+evaluations are exploratory extensions.
 
 Native multi-slot uses the original unprefixed query and ranks with all
 activity-selected query slots, including the original fallback. Prefixed
@@ -25,7 +25,9 @@ query interfaces.
 Fine-tuning retains APE's eight-slot architecture. A frozen BGE-small teacher
 provides CLS targets. The document objective uses Hungarian assignment,
 embedding alignment, activity supervision and slot repulsion. The query
-objective aligns the fixed-slot embedding to the teacher's query embedding.
+objective aligns the fixed-slot embedding to the teacher's query embedding
+in CLS recipes. Ranking recipes supervise support alternatives, with
+same-context weak negatives sampled outside all recorded alternatives.
 
 ## Evaluation protocol
 
@@ -34,7 +36,7 @@ objective aligns the fixed-slot embedding to the teacher's query embedding.
 | NQ Simplified | Test, 16,039 queries | Retrieve the relevant passage from the full native corpus |
 | SQuAD v1.1 | Validation, 10,570 queries | Retrieve the relevant paragraph from the full native corpus |
 | PROPSEARCH | Release label `train`, 36,337 queries | Retrieve the source sentence from the complete corpus |
-| SupportQA v1 | 6,022 rank-eligible silver queries | Rank evidence within the supplied context |
+| SupportQA v1 | 6,016 corrected silver queries | Rank evidence within the supplied context |
 
 Document retrieval reports full first-positive MRR, Recall@1–8 and
 Success@1–8 under Hungarian Average, symmetric MaxSim and query-as-hypothesis
@@ -45,12 +47,15 @@ SupportQA separates single-support and multi-support. Complete-set Success@k
 requires every proposition from at least one sufficient alternative in the
 top k. A frozen mean-pooled BGE teacher supplies the query-independent slot
 mapping. Missing mapped evidence counts as a miss. The primary analysis uses
-the full shared silver cohort. The 4,269-query sensitivity subset consists of
+the full shared silver cohort. The 4,265-query sensitivity subset consists of
 rank-eligible queries that both Sol and Luna marked answerable and for
 which they recorded at least one identical complete support set. Human
-labels play no role in the filter. These tasks measure retrieval.
+labels play no role in the filter. The risk-stratified audit and blind
+sample use separate human support sets on 150 and 99 supported queries.
+These tasks measure retrieval.
 
-See the [complete aggregate results](docs/results/report.md) and the
+See the [annotation findings](docs/results/annotation.md), the
+[complete aggregate results](docs/results/report.md), and the
 [findings summary](docs/results/summary.md). Both come from the same
 verified comparison. Benchmark and model revisions are in
 [the benchmark configuration](configs/benchmarks.json) and
@@ -74,8 +79,12 @@ The [reproduction guide](docs/reproduction.md#dataset-releases) lists the
 local destinations and explains the difference between the current Hub
 releases and the checksum-pinned inputs.
 
-Exact offline replay also requires the frozen ranks, mappings and
-provenance files. A fresh evaluation encodes and ranks the prepared inputs.
-A fresh training job uses the released train and validation files with the
-original APE and BGE-small snapshots. The selected epoch-4 checkpoint stays
-local while experiments continue. See the [workflow requirements](docs/reproduction.md#choose-a-workflow).
+The [fresh-run workflow](docs/reproduction.md#encode-and-rank-fresh-evaluation-arms)
+prepares the pinned inputs, encodes and ranks both interfaces, and produces
+a separate comparison from the new arms. The guide also covers the
+[fresh dense baselines](docs/reproduction.md#dense-baselines)
+and [nine training recipes](docs/reproduction.md#train-a-new-checkpoint). The [compact human qrels](configs/supportqa-human-v1.json)
+join to the verified SupportQA scoring fields by stable IDs and
+decomposition versions. Exact thesis replay uses separately supplied frozen
+ranks, mappings, weights and provenance.
+[Replay requirements](docs/reproduction.md#exact-saved-result-replay)

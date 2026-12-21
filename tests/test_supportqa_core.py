@@ -12,10 +12,10 @@ import numpy as np
 import torch
 
 from ape_retrieval.benchmarks.data import json_lines
-from ape_retrieval.benchmarks.dense import encode_index, encode_texts, open_vectors, rank_dataset
+from ape_retrieval.benchmarks.dense import encode_index, encode_texts, open_vectors, rank_rows, replay_metrics, text_positions
 from ape_retrieval.benchmarks.encoding import tokenizer_from_reference
 from ape_retrieval.supportqa import parse_decomposition, select, selection_order, text_hash, write_rows
-from ape_retrieval.supportqa.supportqa_annotations import compact_prompt_batch, normalize_response, restore_review_ids, QUALITY_AXES
+from ape_retrieval.supportqa.annotations import compact_prompt_batch, normalize_response, restore_review_ids, QUALITY_AXES
 
 
 class SupportQADataTests(unittest.TestCase):
@@ -102,6 +102,19 @@ class SupportQADiagnosticTests(unittest.TestCase):
         result = support_metrics([['p1'], ['p2']], {'p1': 4, 'p2': 0}, [4, 0])
         self.assertEqual(result['best_sufficient_set_per_metric']['completion_rank'], 1)
         self.assertEqual(result['best_sufficient_set_per_metric']['Recall@1'], 1)
+
+
+class SlotCapacityTests(unittest.TestCase):
+    def test_feasibility_uses_any_whole_alternative_and_truncation_keeps_assignments(self):
+        from ape_retrieval.benchmarks.slot_capacity import SUCCESS, paired_outcome, query_metrics
+
+        alternatives = [["p1", "p2", "p3"], ["p4", "p5"]]
+        row = {"ranked_slots": [2, 0, 1], "mapping": {"p1": 2, "p4": 0, "p5": 1}}
+        self.assertEqual(paired_outcome(alternatives, 2, 0, 1), "gain_fits_but_mapping_incomplete")
+        self.assertEqual(paired_outcome(alternatives, 1, 0, 1), "gain_no_alternative_fits")
+        self.assertEqual(query_metrics(alternatives, row, 8)[SUCCESS[8]], 1)
+        self.assertEqual(query_metrics(alternatives, row, 2)[SUCCESS[8]], 0)
+        self.assertEqual(row["mapping"], {"p1": 2, "p4": 0, "p5": 1})
 
 
 class SemanticSupportTests(unittest.TestCase):
@@ -220,25 +233,32 @@ class DenseBaselineTests(unittest.TestCase):
                 encode_index(config, directory, list('abd'), {}, 'bge', root, lambda force=False: False)
 
     def test_exact_full_rank_ties_and_native_ineligibility(self):
-        config = {'baselines': {'contriever': {'score': 'dot_product'}}, 'retrieval': {
-            'ks': [1, 5, 10, 20], 'scoring_query_batch_size': 2, 'ranking_checkpoint_queries': 1}}
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            (root / 'manifest.json').write_text('{}')
-            write_rows(root / 'queries.jsonl', [{'query_id': 'q1', 'split': 'test', 'positive_ids': ['z']},
-                                                 {'query_id': 'q2', 'split': 'test', 'positive_ids': []}])
-            ids = {'corpus': {'z': 0, 'a': 0, 'b': 1}, 'queries': {'q1': 0, 'q2': 1}}
-            scores = np.array([[1, 0], [0, 1]], dtype=np.float32)
-            args = (config, root, root, 'nq', 'contriever', scores, ids, {}, torch.device('cpu'))
-            rank_dataset(*args, lambda force=False: False)
-            row = json.loads((root / 'nq' / 'metrics.json').read_text())['by_split']['test']['dot_product']
-            self.assertEqual(row['eligible_queries'], 1)
-            self.assertEqual(row['metrics']['MRR'], .5)
-            self.assertEqual(row['metrics']['Recall@1'], 0)
-            prediction = next(json_lines(root / 'nq' / 'queries-000000000.jsonl.gz'))
-            self.assertEqual(prediction['aggregations']['dot_product']['top_corpus_indices'], [1, 0, 2])
-            rank_dataset(*args, lambda force=False: self.fail('Complete rank cache should return without scoring'))
+        corpus = [("z", "x"), ("a", "x"), ("b", "y")]
+        queries = [{"query_id": "q1", "query": "x", "split": "test", "positive_ids": ["z"]},
+                   {"query_id": "q2", "query": "y", "split": "test", "positive_ids": []}]
+        positions = text_positions(corpus, queries, None)
+        vectors = np.array([[1, 0], [0, 1]], dtype=np.float32)
+        rows = list(rank_rows(vectors, positions, corpus, queries, None, "dot_product",
+                              {"scoring_query_batch_size": 2}, torch.device("cpu"), lambda: False))
+        metrics = replay_metrics(rows, "nq", corpus, queries, None, "dot_product", None, None)
+        self.assertEqual(metrics["eligible_queries"], 1)
+        self.assertEqual(metrics["metrics"]["MRR"], .5)
+        self.assertEqual(metrics["metrics"]["Recall@1"], 0)
+        self.assertEqual(rows[0]["aggregations"]["dot_product"]["top_ids"], ["a", "z", "b"])
 
+    def test_dense_support_preserves_complete_alternatives_and_ties(self):
+        queries = [{"query_id": "q", "query": "x", "document_id": "d"}]
+        props = {"d": [("p003", "y"), ("p002", "x"), ("p001", "x")]}
+        positions = text_positions([], queries, props)
+        vectors = np.array([[0, 1], [1, 0]], dtype=np.float32)
+        rows = list(rank_rows(vectors, positions, [], queries, props, "cosine",
+                              {}, torch.device("cpu"), lambda: False))
+        self.assertEqual(rows[0]["ranked_ids"], ["p001", "p002", "p003"])
+        metrics = replay_metrics(rows, "supportqa", [], queries, props, "cosine",
+                                 {"primary": ["q"]}, {"q": {"support_sets": [["p001", "p003"], ["p002"]]}})
+        self.assertEqual(metrics["primary"]["metrics"]["Success@1"], 0)
+        self.assertEqual(metrics["primary"]["metrics"]["Success@2"], 1)
+        self.assertEqual(metrics["primary"]["metrics"]["Mapped coverage"], 1)
 
 
 class AnnotationSchemaTests(unittest.TestCase):

@@ -1,33 +1,35 @@
-# APE checkpoint and query-interface findings
+# APE retrieval findings
 
-The document headline uses H2P MRR and Success@1. For SupportQA, the headline uses single-support Success@1 and multi-support complete-set Success@5 and Success@8.
+The ten-checkpoint comparison finds an interface-dependent trade-off between evidence ranking and preservation. Native PROPSEARCH H2P measures retrieval of the source sentence from an atomic proposition query. SupportQA measures the first sufficient single proposition at rank 1 and completion of any sufficient multi-proposition set by rank 5.
 
-Native tuning compares checkpoints on Native multi-slot. Fixed-slot tuning compares checkpoints on Prefixed fixed-slot. Interface deltas compare Prefixed fixed-slot minus Native multi-slot within each checkpoint. The final delta compares complete systems. All deltas are in percentage points.
+- **Query interface matters.** CLS improves fixed-slot H2P MRR over pretrained on NQ and SQuAD. Under native queries, its NQ H2P MRR falls. The highest fixed-slot APE H2P MRR comes from CLS → Hinge on NQ and Hinge → CLS on SQuAD. Reverse Hinge → CLS improves document retrieval over starting Hinge and weakens early evidence ranking on SupportQA.
+- **Ranking supervision helps evidence retrieval.** Hinge outperforms Preservation on early fixed-slot silver endpoints and stays close to pretrained APE on native PROPSEARCH.
+- **The exploratory losses show trade-offs.** The mixture improves the early fixed-slot silver endpoints over Hinge with a native PROPSEARCH drop. Against Listwise, it improves preservation and single-support Success@1, while their multi-support Success@5 difference is uncertain. SlotBCE improves early silver evidence ranking over Preservation. Hinge retains a higher single-support Success@1 and native PROPSEARCH H2P MRR.
 
-[Complete report](report.md)
+## Selected matched contrasts
 
-| Metric | Pretrained Native multi-slot | Pretrained Prefixed fixed-slot | Fine-tuned Native multi-slot | Fine-tuned Prefixed fixed-slot | Native tuning Δ | Fixed-slot tuning Δ | Pretrained interface Δ | Fine-tuned interface Δ | Fine-tuned fixed vs pretrained native Δ |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| NQ · MRR | 0.4235 | 0.2190 | 0.4062 | 0.2824 | -1.73 | +6.34 | -20.45 | -12.39 | -14.11 |
-| NQ · Success@1 | 0.3124 | 0.1488 | 0.2972 | 0.1910 | -1.53 | +4.22 | -16.36 | -10.61 | -12.14 |
-| SQuAD · MRR | 0.7235 | 0.5281 | 0.7345 | 0.6840 | +1.11 | +15.59 | -19.54 | -5.05 | -3.95 |
-| SQuAD · Success@1 | 0.6333 | 0.4310 | 0.6425 | 0.5817 | +0.92 | +15.07 | -20.23 | -6.07 | -5.16 |
-| PROPSEARCH · MRR | 0.9685 | 0.7514 | 0.9666 | 0.8739 | -0.18 | +12.26 | -21.71 | -9.27 | -9.45 |
-| PROPSEARCH · Success@1 | 0.9611 | 0.7304 | 0.9581 | 0.8609 | -0.29 | +13.05 | -23.07 | -9.73 | -10.02 |
-| SupportQA · Silver · single-support · Complete-set Success@1 | 0.5460 | 0.5101 | 0.6120 | 0.5971 | +6.60 | +8.70 | -3.59 | -1.49 | +5.11 |
-| SupportQA · Silver · single-support · high agreement (n=3,336) · Complete-set Success@1 | 0.5609 | 0.5273 | 0.6304 | 0.6154 | +6.95 | +8.81 | -3.36 | -1.50 | +5.46 |
-| SupportQA · Silver · multi-support · Complete-set Success@5 | 0.6784 | 0.6784 | 0.7023 | 0.6921 | +2.39 | +1.37 | +0.00 | -1.02 | +1.37 |
-| SupportQA · Silver · multi-support · Complete-set Success@8 | 0.6784 | 0.6784 | 0.8821 | 0.8821 | +20.36 | +20.36 | +0.00 | +0.00 | +20.36 |
-| SupportQA · Silver · multi-support · high agreement (n=933) · Complete-set Success@5 | 0.6913 | 0.6913 | 0.6892 | 0.6763 | -0.21 | -1.50 | +0.00 | -1.29 | -1.50 |
-| SupportQA · Silver · multi-support · high agreement (n=933) · Complete-set Success@8 | 0.6913 | 0.6913 | 0.8585 | 0.8585 | +16.72 | +16.72 | +0.00 | +0.00 | +16.72 |
+| Population | Query interface | Queries | Endpoint | Contrast | Checkpoint | Reference | Δ pp | 95% interval (pp) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| NQ | Native multi-slot | 16039 | MRR | CLS epoch 4 vs Pretrained APE | 0.4062 | 0.4235 | -1.73 | — |
+| NQ | Prefixed fixed-slot | 16039 | MRR | CLS epoch 4 vs Pretrained APE | 0.2824 | 0.2190 | +6.34 | — |
+| SQuAD | Native multi-slot | 10570 | MRR | CLS epoch 4 vs Pretrained APE | 0.7345 | 0.7235 | +1.11 | — |
+| SQuAD | Prefixed fixed-slot | 10570 | MRR | CLS epoch 4 vs Pretrained APE | 0.6840 | 0.5281 | +15.59 | — |
+| NQ | Prefixed fixed-slot | 16039 | MRR | Hinge → CLS vs Hinge | 0.3293 | 0.2406 | +8.87 | — |
+| Silver · single support | Prefixed fixed-slot | 3755 | Success@1 | Hinge vs Preservation | 0.6746 | 0.3744 | +30.01 | [+28.15, +31.88] |
+| Silver · multi support | Prefixed fixed-slot | 2261 | Success@5 | Hinge vs Preservation | 0.7921 | 0.6572 | +13.49 | [+11.56, +15.46] |
+| Silver · multi support | Prefixed fixed-slot | 2261 | Success@8 | CLS epoch 4 vs Pretrained APE | 0.8819 | 0.6780 | +20.39 | — |
+| Silver · multi support | Prefixed fixed-slot | 2261 | Success@5 | Hinge + Listwise vs Hinge | 0.8120 | 0.7921 | +1.99 | [+0.66, +3.27] |
+| Silver · multi support | Prefixed fixed-slot | 2261 | Success@5 | Hinge + Listwise vs Listwise | 0.8120 | 0.8147 | -0.27 | [-1.46, +0.96] |
+| Risk audit · multi support | Prefixed fixed-slot | 70 | Success@5 | Hinge + Listwise vs Hinge | 0.7429 | 0.6571 | +8.57 | [+2.86, +15.71] |
+| Blind · multi support | Prefixed fixed-slot | 24 | Success@5 | Hinge + Listwise vs Hinge | 0.7500 | 0.6250 | +12.50 | [+0.00, +25.00] |
+| Silver · single support | Prefixed fixed-slot | 3755 | Success@1 | SlotBCE vs Preservation | 0.5952 | 0.3744 | +22.08 | [+20.18, +23.97] |
+| Silver · single support | Prefixed fixed-slot | 3755 | Success@1 | SlotBCE vs Hinge | 0.5952 | 0.6746 | -7.94 | [-9.29, -6.55] |
+| PROPSEARCH | Native multi-slot | 36337 | MRR | Hinge vs Pretrained APE | 0.9680 | 0.9685 | -0.04 | [-0.22, +0.13] |
+| PROPSEARCH | Native multi-slot | 36337 | MRR | Hinge + Listwise vs Hinge | 0.9610 | 0.9680 | -0.70 | [-0.84, -0.57] |
+| PROPSEARCH | Native multi-slot | 36337 | MRR | Hinge + Listwise vs Listwise | 0.9610 | 0.9270 | +3.40 | [+3.16, +3.64] |
+| PROPSEARCH | Native multi-slot | 36337 | MRR | SlotBCE vs Preservation | 0.9567 | 0.9721 | -1.53 | [-1.70, -1.37] |
+| PROPSEARCH | Native multi-slot | 36337 | MRR | Hinge → CLS vs CLS → Hinge | 0.9660 | 0.9693 | -0.33 | [-0.48, -0.19] |
 
-## Findings
+Scores are fractions. Deltas are signed percentage points. The 95% paired context-cluster intervals describe evaluation-sample uncertainty for fixed checkpoints. All adaptations use one training seed. The two human populations have distinct sampling designs and do not estimate population prevalence. Human qrels assess retrieval under a teacher-based mapping. The sequential checkpoints have different update ancestries.
 
-- **NQ against pretrained Native multi-slot.** Fine-tuned Native multi-slot changed H2P MRR by -1.73 pp and Success@1 by -1.53 pp. Fine-tuned Prefixed fixed-slot changed them by -14.11 pp and -12.14 pp across complete systems. Holding the fixed-slot interface constant, fine-tuning changed those metrics by +6.34 pp and +4.22 pp.
-- **SQuAD against pretrained Native multi-slot.** Fine-tuned Native multi-slot changed H2P MRR by +1.11 pp and Success@1 by +0.92 pp. Fine-tuned Prefixed fixed-slot changed them by -3.95 pp and -5.16 pp across complete systems. Holding the fixed-slot interface constant, fine-tuning changed those metrics by +15.59 pp and +15.07 pp.
-- **PROPSEARCH against pretrained Native multi-slot.** Fine-tuned Native multi-slot changed H2P MRR by -0.18 pp and Success@1 by -0.29 pp. Fine-tuned Prefixed fixed-slot changed them by -9.45 pp and -10.02 pp across complete systems. Holding the fixed-slot interface constant, fine-tuning changed those metrics by +12.26 pp and +13.05 pp.
-- **SupportQA.** Relative to pretrained Native multi-slot, fine-tuned Native multi-slot changed single-support Success@1 by +6.60 pp and multi-support Success@5 and @8 by +2.39 pp and +20.36 pp. Fine-tuned Prefixed fixed-slot changed those metrics by +5.11 pp, +1.37 pp and +20.36 pp across complete systems. Within Prefixed fixed-slot the changes were +8.70 pp, +1.37 pp and +20.36 pp. The Success@8 gain covers the full shared multi-support cohort.
-- **Support size.** Minimum sets of two or three propositions account for 416 of the 461 net additional fixed-slot successes at rank eight. The larger minimum-set groups are sparse.
-- **High-agreement silver.** On the 4,269-query Sol–Luna subset, single-support Success@1 changed by +6.95 pp on Native multi-slot and +8.81 pp on Prefixed fixed-slot. Multi-support Success@5 changed by -0.21 pp and -1.50 pp, while Success@8 changed by +16.72 pp and +16.72 pp. The early single-support and deeper complete-set gains persist. The filter retains 88.8% of single-support and 41.2% of multi-support cases, so these results describe a different mix of queries.
-- **PROPSEARCH preservation.** Native multi-slot is the primary preservation test. Native HA and MaxSim MRR changed by +0.06 pp and -0.27 pp, respectively. The prefixed fixed-slot results answer a separate transfer question on proposition statements.
-- **Secondary result.** NQ MaxSim MRR changed by -3.66 pp within Native multi-slot and -3.45 pp within Prefixed fixed-slot. SQuAD Native HA MRR changed by -2.11 pp, qualifying its H2P gain. The complete PROPSEARCH proposition-count strata are in the local full-precision results.
+[Complete results](report.md) · [Reproduction](../reproduction.md)
